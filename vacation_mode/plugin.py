@@ -1,4 +1,4 @@
-from bdh_sdk import OWNER_ONLY, PluginSpec, Setting, Tile
+from bdh_sdk import ADMIN_ONLY, PluginSpec, Setting, Tile
 from bdh_sdk.plugins import BOOL, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET
 
 spec = PluginSpec(
@@ -13,7 +13,7 @@ spec = PluginSpec(
             section="more",
             subtitle="Away & arrival",
             order=30,
-            modes=OWNER_ONLY,
+            modes=ADMIN_ONLY,
         ),
     ),
     settings=(

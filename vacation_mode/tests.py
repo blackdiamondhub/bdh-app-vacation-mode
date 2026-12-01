@@ -437,7 +437,7 @@ class VerifyEntityStateTests(TestCase):
         self.assertTrue(success)
 
 
-def _make_owner(username="owner"):
+def _make_admin(username="admin"):
     from django.contrib.auth.models import User
     return User.objects.create_user(username, password="pw", is_staff=True)
 
@@ -447,7 +447,7 @@ class ViewTests(TestCase):
 
     def setUp(self):
         self.client = Client()
-        self.client.force_login(_make_owner())
+        self.client.force_login(_make_admin())
         p = patch(
             "vacation_mode.views.get_current_season",
             return_value=("heating", 5.0),
@@ -546,7 +546,7 @@ class DryRunTests(TestCase):
         """Execute view should pass dry_run to start_execution."""
         mock_start.return_value = ("abc123", None)
         client = Client()
-        client.force_login(_make_owner())
+        client.force_login(_make_admin())
         response = client.post(
             "/vacation_mode/api/execute/",
             data=json.dumps({"mode": "vacation", "dry_run": True}),
@@ -857,7 +857,7 @@ class AdditionalViewTests(TestCase):
 
     def setUp(self):
         self.client = Client()
-        self.client.force_login(_make_owner())
+        self.client.force_login(_make_admin())
         p = patch(
             "vacation_mode.views.get_current_season",
             return_value=("heating", 5.0),
@@ -973,7 +973,7 @@ class TemplateRenderTests(TestCase):
 
     def setUp(self):
         self.client = Client()
-        self.client.force_login(_make_owner())
+        self.client.force_login(_make_admin())
         p = patch(
             "vacation_mode.views.get_current_season",
             return_value=("heating", 5.0),
@@ -1031,7 +1031,7 @@ class HomepageIconTests(TestCase):
 
     def test_homepage_shows_vacation_icon_when_logged_in(self):
         from django.contrib.auth.models import User
-        user = User.objects.create_user("owner", password="pw", is_staff=True)
+        user = User.objects.create_user("admin", password="pw", is_staff=True)
         self.client.force_login(user)
         response = self.client.get("/")
         self.assertContains(response, 'href="/vacation_mode/"')
@@ -1079,9 +1079,9 @@ class SeleniumVacationModeTests(StaticLiveServerTestCase):
         # Reset browser state between tests
         self.driver.get('about:blank')
         self.driver.delete_all_cookies()
-        # The page is owner-only: log in by planting a session cookie.
+        # The page is admin-only: log in by planting a session cookie.
         client = Client()
-        client.force_login(_make_owner())
+        client.force_login(_make_admin())
         self.driver.get(self.live_server_url)
         self.driver.add_cookie({
             "name": "sessionid",
