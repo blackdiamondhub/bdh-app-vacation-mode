@@ -1035,7 +1035,9 @@ class HomepageIconTests(TestCase):
         self.client.force_login(user)
         response = self.client.get("/")
         self.assertContains(response, 'href="/vacation_mode/"')
-        self.assertContains(response, "vacation_mode/hub/icon.svg")
+        # Newer hubs inline tile icons as a data: URI; older ones link the static file.
+        self.assertRegex(response.content.decode(),
+                         r'<img src="(?:data:image/svg\+xml[^"]+|[^"]*vacation_mode/hub/icon\.svg)"')
         self.assertContains(response, "Vacation Mode")
 
     def test_homepage_hides_vacation_icon_when_logged_out(self):

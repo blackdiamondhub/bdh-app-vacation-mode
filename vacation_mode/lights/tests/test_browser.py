@@ -124,6 +124,18 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'})", el)
         el.click()
 
+    def save(self):
+        """Save the way a person would: the hub's floating bar in its Settings shell,
+        else the page's own bar."""
+        if self.driver.find_elements(By.ID, "hst-dirty"):
+            btn = self.driver.find_element(By.CSS_SELECTOR, "#hst-dirty.on [data-act=save]")
+            WebDriverWait(self.driver, 5).until(lambda d: btn.is_displayed() and btn.is_enabled())
+            btn.click()
+            return
+        save = self.driver.find_element(By.CSS_SELECTOR, "#li-form [data-save]")
+        WebDriverWait(self.driver, 5).until(lambda d: save.is_enabled())
+        self.click(save)
+
     def layout_ok(self, where):
         r = self.driver.execute_script(LAYOUT_JS, ", ".join(TARGETS))
         self.assertIsNone(r["page"], f"{where}: page scrolls sideways {r['page']}")
@@ -196,8 +208,10 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
                 self.size(w, h)
                 self.open(f"/vacation_mode/lights/slots/{sid}/", "#li-form")
                 self.layout_ok(f"editor {w}")
+                # In the hub's Settings shell its floating bar replaces the page's own.
+                hub_bar = self.driver.find_elements(By.ID, "hst-dirty")
                 bar = self.driver.find_element(By.CSS_SELECTOR, ".li-savebar")
-                self.assertTrue(bar.is_displayed())
+                self.assertEqual(bar.is_displayed(), not hub_bar)
                 self.shot("slot_edit", w, h)
 
     def test_add_a_custom_slot(self):
@@ -214,10 +228,8 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         row = form.find_element(By.CSS_SELECTOR, f'.li-light[data-light="{ONOFF}"]')
         self.click(row.find_element(By.TAG_NAME, "label"))
         self.shot("slot_new", 1440, 900)
-        save = form.find_element(By.CSS_SELECTOR, "[data-save]")
-        WebDriverWait(self.driver, 5).until(lambda d: save.is_enabled())
         time.sleep(0.6)  # let the live check settle
-        self.click(save)
+        self.save()
         WebDriverWait(self.driver, 10).until(EC.presence_of_element_located((By.ID, "li-settings")))
         slots = LightsConfig.get().slots
         self.assertEqual([s["name"] for s in slots], ["Dinner", "Dessert"])
@@ -238,10 +250,12 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         err = row.find_element(By.CSS_SELECTOR, "[data-err-light]")
         WebDriverWait(self.driver, 10).until(lambda d: err.is_displayed() and "Also in Living room" in err.text)
         bar = self.driver.find_element(By.CSS_SELECTOR, ".li-savebar")
-        self.assertIn("Fix 1 problem to save", bar.text)
+        if not self.driver.find_elements(By.ID, "hst-dirty"):
+            # The app's own Settings shell (the one the hub shows): the bar counts the problems.
+            self.assertIn("Fix 1 problem to save", bar.text)
         self.layout_ok("editor with an error 390")
         self.shot("slot_error", 390, 844)
-        self.click(bar.find_element(By.CSS_SELECTOR, "[data-save]"))
+        self.save()
         time.sleep(0.5)
         self.assertEqual(len(LightsConfig.get().slots), 1)
         # Brightness goes in tens.
