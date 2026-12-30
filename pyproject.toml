@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-vacation-mode"
-version = "2.0.2b1"
+version = "2.1.0b1"
 description = "Black Diamond Hub app: Vacation / home mode switching via Home Assistant and the bdl_modes AppDaemon app"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
-    "bdh-sdk>=0.57,<1",
+    "bdh-sdk>=0.68,<1",
     "requests",
 ]
 
@@ -28,4 +28,5 @@ vacation_mode = [
     "templates/**/*",
     "static/**/*",
     "migrations/*.py",
+    "lights/tests/fixtures/*.json",
 ]

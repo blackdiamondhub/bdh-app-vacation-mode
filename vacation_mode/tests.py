@@ -1764,19 +1764,53 @@ class ManifestTests(TestCase):
         """Every service the built-in steps call, and every entity they verify, is granted."""
         from fnmatch import fnmatchcase
         from .executor import SEASON_OUTDOOR_AVG_ENTITY
+        from bdh_sdk.ha_scope import call_grant_problem
         perms = self.spec.permissions
         reads = [p[len("ha.read:"):] for p in perms if p.startswith("ha.read:")]
-        calls = {p[len("ha.call:"):] for p in perms if p.startswith("ha.call:")}
+        calls = {p for p in perms if p.startswith("ha.call:")}
         used_calls = set()
         for season in (SEASON_HEATING, SEASON_COOLING):
             for step in build_vacation_steps(season) + build_home_steps(season):
                 for action in step.get("actions", []):
-                    used_calls.add(action["action"].replace("/", "."))
+                    svc = action["action"].replace("/", ".")
                     for eid in _get_entity_ids_for_action(action):
+                        used_calls.add(f"ha.call:{svc}@{eid}")
                         self.assertTrue(any(fnmatchcase(eid, g) for g in reads), eid)
-        self.assertEqual(used_calls, calls)
+        # Every fixed step is an exact service/entity pair (no broad grants);
+        # the only picks are the evening lights.
+        lights = {"ha.call:light.turn_on@pick:light.*", "ha.call:light.turn_off@pick:light.*"}
+        self.assertEqual(used_calls | lights, calls)
+        for perm in calls:
+            self.assertIsNone(call_grant_problem(perm), perm)
+        self.assertGreaterEqual(self.spec.min_hub, 1)
+        for eid in ("light.kitchen_main_lights", "input_select.bdl_occupancy", "sun.sun"):
+            self.assertTrue(any(fnmatchcase(eid, g) for g in reads), eid)
         for eid in ("input_boolean.home_away_mode_enabled", SEASON_OUTDOOR_AVG_ENTITY):
             self.assertTrue(any(fnmatchcase(eid, g) for g in reads), eid)
+
+    def test_every_step_runs_under_the_scoped_grants_with_no_lights_picked(self):
+        """The upgrade path: after the admin saves the new exact grants (no
+        lights picked yet, legacy grants refused), every built-in step call
+        still gets through the hub's check."""
+        from bdh_sdk import rpc
+        from bdh_sdk.testing import FakeBroker
+        broker = FakeBroker.for_plugin(self.spec, install=True)
+        broker.ha_legacy_ok = False
+        broker.on("ha.call_service", lambda p: [True, None])
+        broker.start()
+        self.addCleanup(broker.stop)
+        self.addCleanup(rpc.flush, 5)
+        n = 0
+        for season in (SEASON_HEATING, SEASON_COOLING):
+            for step in build_vacation_steps(season) + build_home_steps(season):
+                for action in step.get("actions", []):
+                    ok, err = call_ha_service(
+                        action["action"], action.get("data", {}), device_id=action.get("device_id"),
+                        area_id=action.get("area_id"), entity_id_override=action.get("entity_id_override"))
+                    self.assertEqual((ok, err), (True, None), action)
+                    n += 1
+        self.assertGreater(n, 0)
+        self.assertEqual(len(broker.ops("ha.call_service")), n)
 
 
 class BrokerTests(TestCase):
