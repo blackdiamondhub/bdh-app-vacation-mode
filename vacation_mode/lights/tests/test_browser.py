@@ -1,13 +1,17 @@
 """Presence lighting in a real browser: the settings page, the slot editor and the
-card on the Vacation Mode page at 1920, 1440 and 390 px wide. Nothing may spill
-out of its card or the page, touch targets are at least 48 px, and the editor's
-live check, brightness stepper, save and hold-to-remove work.
+card on the Vacation Mode page at exact viewports (1920x1080, 1440x900, 390x844, and
+1920x1015, the hub's app frame). Nothing may spill out of its card or the page,
+touch targets are at least 48 px, the card sits where it belongs, its tags line up
+with its switch, and the editor's live check, brightness stepper, save and
+hold-to-remove work. Data is the suggested plan on Sun Peaks' recorded lights, today.
 
-Set ``LIVEDIN_SHOTS`` to a directory to also save full-page screenshots."""
+Set ``LIVEDIN_SHOTS`` to a directory to also save screenshots (viewport and full page);
+each file's pixel size is checked against its name."""
 import os
+import struct
 import time
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest import mock
 
 from django.contrib.auth.models import User
@@ -17,8 +21,8 @@ from django.test import Client, override_settings, tag
 from vacation_mode.models import LightsConfig
 from vacation_mode.tests import BM_PREVIEW, BM_STATUS, BM_URL, SELENIUM_AVAILABLE, _chrome_service
 
-from .. import plan, ui
-from .base import DIMMER, ONOFF, WINTER, LightsSetup, local, one_slot
+from .. import clock, plan, ui
+from .base import DIMMER, LODGE, ONOFF, LightsSetup, local, one_slot
 
 if SELENIUM_AVAILABLE:
     from selenium import webdriver
@@ -29,11 +33,29 @@ if SELENIUM_AVAILABLE:
     from selenium.webdriver.support.ui import WebDriverWait
 
 WIDTHS = ((1920, 1080), (1440, 900), (390, 844))
+FRAME = (1920, 1015)  # the app's iframe on the 1920x1080 wall screen
+TODAY = datetime.now(LODGE).date()
 SHOTS = os.environ.get("LIVEDIN_SHOTS")
 
 # Everything a finger presses. Inline text links in sentences are exempt.
 TARGETS = ("button", "a.hst-btn", "a.li-slot", ".li-seg label", "input.hst-in", "select.hst-in",
            ".li-light > label", ".li-foot a.lk")
+
+# Every tag on the card ends at or before the switch's right edge.
+TAGS_JS = """
+var card = document.getElementById('livedin'), tog = card.querySelector('.li-tog').getBoundingClientRect();
+var out = [];
+card.querySelectorAll('.li-row .li-tag').forEach(function (t) {
+    var r = t.getBoundingClientRect();
+    if (r.width && r.right > tog.right + 0.5) out.push(t.textContent + ' ' + r.right + '>' + tog.right);
+    // the words sit inside the pill (a page-wide .tg rule once squeezed it to 28px)
+    var range = document.createRange(); range.selectNodeContents(t);
+    var tr = range.getBoundingClientRect();
+    if (r.width && (tr.right > r.right + 0.5 || tr.left < r.left - 0.5 || t.scrollWidth > t.clientWidth + 1))
+        out.push(t.textContent + ' spills its pill');
+});
+return out;
+"""
 
 LAYOUT_JS = """
 var out = {page: null, spill: [], small: []};
@@ -93,10 +115,11 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         super().setUp()
         ui.reset_names()
         self.addCleanup(ui.reset_names)
-        self.now = local(WINTER, 15)
+        self.now = local(TODAY, 15)
         self._patch("vacation_mode.lights.clock.now", lambda: self.now)
+        self.bm_status = dict(BM_STATUS)
         self._patch("vacation_mode.views.bdl_client.call",
-                    lambda cmd, **kw: (BM_STATUS if cmd == "status" else BM_PREVIEW, None, 200))
+                    lambda cmd, **kw: (self.bm_status if cmd == "status" else BM_PREVIEW, None, 200))
         self.ha.light(ONOFF)
         self.allow(*self.picks, ONOFF)
         d = self.driver
@@ -108,16 +131,24 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         d.add_cookie({"name": "sessionid", "value": client.cookies["sessionid"].value, "path": "/"})
 
     # --- helpers -------------------------------------------------------------------
+    def at(self, hh, mm=0, next_day=False):
+        return local(TODAY, hh, mm, next_day=next_day)
+
     def size(self, w, h):
-        self.driver.set_window_size(w, h)
-        # The window includes browser chrome only when not headless; check the viewport.
-        vw = self.driver.execute_script("return window.innerWidth")
-        if vw != w:
-            self.driver.set_window_size(w + (w - vw), h)
+        """Set the page's viewport to exactly w x h (not the window: a window has chrome)."""
+        self.vp = (w, h)
+        self.driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride",
+                                    {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False})
+
+    def check_viewport(self):
+        got = tuple(self.driver.execute_script("return [window.innerWidth, window.innerHeight]"))
+        self.assertEqual(got, self.vp, "viewport")
 
     def open(self, path, wait_css):
         self.driver.get(self.live_server_url + path)
-        return WebDriverWait(self.driver, 20).until(EC.presence_of_element_located((By.CSS_SELECTOR, wait_css)))
+        el = WebDriverWait(self.driver, 20).until(EC.presence_of_element_located((By.CSS_SELECTOR, wait_css)))
+        self.check_viewport()
+        return el
 
     def click(self, el):
         """Click like a finger after scrolling: the save bar floats over the page's foot."""
@@ -142,34 +173,45 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.assertEqual(r["spill"], [], f"{where}: content spills out of its card")
         self.assertEqual(r["small"], [], f"{where}: touch targets under 48 px")
 
+    def tags_ok(self, where):
+        self.assertEqual(self.driver.execute_script(TAGS_JS), [], f"{where}: a tag ends past the switch")
+
+    def _png(self, path, w, h):
+        self.driver.save_screenshot(path)
+        with open(path, "rb") as f:
+            head = f.read(24)
+        self.assertEqual(struct.unpack(">II", head[16:24]), (w, h), path)
+
     def shot(self, name, w, h):
         if not SHOTS:
             return
         os.makedirs(SHOTS, exist_ok=True)
         d = self.driver
+        self.assertEqual(self.vp, (w, h))
         time.sleep(0.3)
         full = d.execute_script("return Math.max(document.documentElement.scrollHeight, document.body.scrollHeight)")
-        d.save_screenshot(os.path.join(SHOTS, f"{name}_{w}x{h}.png"))
+        self._png(os.path.join(SHOTS, f"{name}_{w}x{h}.png"), w, h)
         if full > h + 4:
             d.execute_cdp_cmd("Emulation.setDeviceMetricsOverride",
-                              {"width": w, "height": full, "deviceScaleFactor": 1, "mobile": w < 600})
+                              {"width": w, "height": full, "deviceScaleFactor": 1, "mobile": False})
             time.sleep(0.3)
-            d.save_screenshot(os.path.join(SHOTS, f"{name}_{w}x{h}_full.png"))
-            d.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
+            self._png(os.path.join(SHOTS, f"{name}_{w}x{h}_full.png"), w, full)
+            self.size(w, h)
 
-    def evening(self):
-        """The suggested plan with real lights, the lodge away, 7:01 PM with lights on."""
-        slots = plan.default_slots()
-        lights = [DIMMER, ONOFF] + [e for e in self.picks if e not in (DIMMER, ONOFF)]
-        for i, s in enumerate(slots):
-            s["lights"] = [{"entity_id": lights[i % len(lights)], "pct": None if lights[i % len(lights)] == ONOFF
-                            else 40}]
-        self.enable(slots)
-        t = local(WINTER, 12, 5)
-        while t <= local(WINTER, 19, 1):
+    def run_until(self, hh, mm=0, next_day=False, step=timedelta(minutes=2), start=None):
+        t = start or self.at(12, 5)
+        end = self.at(hh, mm, next_day=next_day)
+        while t <= end:
             self.tick(t)
-            t += timedelta(minutes=2)
-        self.now = local(WINTER, 19, 2)
+            t += step
+        self.now = end + timedelta(minutes=1)
+        return end
+
+    def evening(self, hh=19, mm=1):
+        """The suggested plan as shipped (real lights and brightness), the lodge
+        away, today, run to ``hh:mm`` (7:01 PM: Dinner's dimmed lights are on)."""
+        self.enable(plan.default_slots())
+        self.run_until(hh, mm)
 
     # --- the settings page -----------------------------------------------------------
     def test_settings_page_fits_at_every_width(self):
@@ -211,8 +253,39 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
                 # In the hub's Settings shell its floating bar replaces the page's own.
                 hub_bar = self.driver.find_elements(By.ID, "hst-dirty")
                 bar = self.driver.find_element(By.CSS_SELECTOR, ".li-savebar")
-                self.assertEqual(bar.is_displayed(), not hub_bar)
+                # No bar until something changes; the back link is the way out.
+                self.assertFalse(bar.is_displayed())
+                self.assertEqual(self.driver.find_element(By.CSS_SELECTOR, "#li-remove .lbl").text,
+                                 "Remove Dinner")
+                if w <= 600:
+                    self.after_row_ok()
                 self.shot("slot_edit", w, h)
+                stepper = self.driver.find_element(By.CSS_SELECTOR, ".li-light:not(.off) .li-step")
+                self.click(stepper.find_element(By.CSS_SELECTOR, '[data-step="10"]'))
+                WebDriverWait(self.driver, 5).until(lambda d: bar.is_displayed() != bool(hub_bar))
+                if w <= 600:
+                    # An on/off light says so under its name, not on a line of its own.
+                    row = self.driver.find_element(By.CSS_SELECTOR, f'.li-light[data-light="{ONOFF}"]')
+                    self.click(row.find_element(By.TAG_NAME, "label"))
+                    small = row.find_element(By.CSS_SELECTOR, ".li-onoff2")
+                    self.assertTrue(small.is_displayed())
+                    self.assertFalse(row.find_element(By.CSS_SELECTOR, ".li-onoff").is_displayed())
+                    name = row.find_element(By.CSS_SELECTOR, ".t")
+                    self.assertAlmostEqual(small.rect["x"], name.rect["x"], delta=1)
+                    self.layout_ok(f"editor {w} with an on/off light")
+                    self.shot("slot_edit_onoff", w, h)
+
+    def after_row_ok(self):
+        """Phone: After [slot] / [ends] / [0] to [5] min later, the last kept on one line."""
+        js = """var r = document.querySelector('[data-mode=after] .ctl'), o = {};
+            ['select[name=after]', 'select[name=edge]', 'input[name=gap_min]', 'input[name=gap_max]'].forEach(function (q) {
+                var b = r.querySelector(q).getBoundingClientRect(); o[q.split('=')[1].replace(']', '')] = [b.top, b.bottom]; });
+            var u = r.querySelectorAll('.li-nw .hst-unit'); o.unit = [u[1].getBoundingClientRect().top]; return o;"""
+        o = self.driver.execute_script(js)
+        self.assertLess(o["after"][0], o["edge"][0])
+        self.assertGreaterEqual(o["gap_min"][0], o["edge"][1] - 1)
+        self.assertAlmostEqual(o["gap_min"][0], o["gap_max"][0], delta=2)
+        self.assertLess(o["unit"][0], o["gap_min"][1])
 
     def test_add_a_custom_slot(self):
         self.enable(one_slot(DIMMER, name="Dinner", sid="din"))
@@ -220,6 +293,9 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.open("/vacation_mode/lights/", "#li-settings")
         self.driver.find_element(By.PARTIAL_LINK_TEXT, "Add slot").click()
         form = WebDriverWait(self.driver, 10).until(EC.presence_of_element_located((By.ID, "li-form")))
+        # A new slot starts with nothing ticked.
+        self.assertEqual(form.find_elements(By.CSS_SELECTOR, "input[name=light]:checked"), [])
+        self.shot("slot_new", 1440, 900)
         form.find_element(By.NAME, "name").send_keys("Dessert")
         # Starts after Dinner ends.
         self.click(form.find_element(By.XPATH, ".//input[@name='mode'][@value='after']/.."))
@@ -227,7 +303,6 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.assertFalse(form.find_element(By.NAME, "win_from").is_displayed())
         row = form.find_element(By.CSS_SELECTOR, f'.li-light[data-light="{ONOFF}"]')
         self.click(row.find_element(By.TAG_NAME, "label"))
-        self.shot("slot_new", 1440, 900)
         time.sleep(0.6)  # let the live check settle
         self.save()
         WebDriverWait(self.driver, 10).until(EC.presence_of_element_located((By.ID, "li-settings")))
@@ -250,14 +325,27 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         err = row.find_element(By.CSS_SELECTOR, "[data-err-light]")
         WebDriverWait(self.driver, 10).until(lambda d: err.is_displayed() and "Also in Living room" in err.text)
         bar = self.driver.find_element(By.CSS_SELECTOR, ".li-savebar")
-        if not self.driver.find_elements(By.ID, "hst-dirty"):
-            # The app's own Settings shell (the one the hub shows): the bar counts the problems.
+        save = bar.find_element(By.CSS_SELECTOR, "[data-save]")
+        own_bar = not self.driver.find_elements(By.ID, "hst-dirty")
+        if own_bar:
+            # The app's own Settings shell (the one the hub shows): the bar counts the
+            # problems and Save looks disabled until they're fixed.
             self.assertIn("Fix 1 problem to save", bar.text)
+            self.assertEqual(save.get_attribute("aria-disabled"), "true")
         self.layout_ok("editor with an error 390")
         self.shot("slot_error", 390, 844)
-        self.save()
+        if own_bar:
+            form.submit()  # Enter in a field: still refused
+        else:
+            self.save()
         time.sleep(0.5)
         self.assertEqual(len(LightsConfig.get().slots), 1)
+        if own_bar:
+            self.click(form.find_element(By.NAME, "win_from"))
+            self.driver.execute_script(
+                "var f=document.getElementById('li-form');f.win_from.value='21:00';f.win_to.value='21:00';"
+                "f.win_from.dispatchEvent(new Event('input',{bubbles:true}));")
+            WebDriverWait(self.driver, 10).until(lambda d: save.get_attribute("aria-disabled") is None)
         # Brightness goes in tens.
         out = row.find_element(By.TAG_NAME, "output")
         before = int(out.text.rstrip("%"))
@@ -284,7 +372,7 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         cfg = LightsConfig.get()
         cfg.enabled = False
         cfg.save()
-        for w, h in WIDTHS:
+        for w, h in WIDTHS + (FRAME,):
             with self.subTest(width=w):
                 self.size(w, h)
                 card = self.open("/vacation_mode/", "#li-slot #livedin")
@@ -299,7 +387,136 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
                     .get_attribute("aria-checked") == "true")
                 self.assertTrue(LightsConfig.get().enabled)
                 self.assertIn("On now", card.text)
+                self.assertRegex(card.text, r"Dining Room Chandelier\s*60%")
                 self.layout_ok(f"card on {w}")
+                self.tags_ok(f"card on {w}")
+                self.placed_ok(w)
                 self.shot("card_on", w, h)
                 card.find_element(By.CSS_SELECTOR, "[data-li-toggle]").click()
                 WebDriverWait(self.driver, 10).until(lambda d: not LightsConfig.get().enabled)
+
+    def placed_ok(self, w):
+        """Last card in the right-hand column (after "Here now?", above Dry run); on a
+        phone, after "Plan an arrival" and the other cards. Never above a main card."""
+        r = self.driver.execute_script("""
+            var card = document.getElementById('livedin'), cols = document.querySelectorAll('#main .grid > .col');
+            var col = card.closest('.col'), i = Array.prototype.indexOf.call(cols, col);
+            var cards = Array.prototype.filter.call(col.children, function (c) { return c.offsetHeight; });
+            var last = cards[cards.length - 1], dry = col.querySelector('.dry, [onclick*=Dry], [onclick*=dry]');
+            var plan = document.getElementById('plan-foot'), here = Array.prototype.find.call(
+                document.querySelectorAll('#main .card h3'), function (h) { return /Here now/.test(h.textContent); });
+            var cr = card.getBoundingClientRect();
+            return {col: i, cols: cols.length, lastOrDry: last.id === 'li-slot' || (last.contains(dry) && cards[cards.length - 2].id === 'li-slot'),
+                    belowPlan: plan ? cr.top > plan.getBoundingClientRect().bottom || cr.left > plan.getBoundingClientRect().right : true,
+                    belowHere: here ? cr.top > here.getBoundingClientRect().bottom : true,
+                    planVisible: plan ? plan.getBoundingClientRect().bottom <= window.innerHeight : true};""")
+        self.assertEqual(r["col"], r["cols"] - 1, r)
+        self.assertTrue(r["lastOrDry"], r)
+        self.assertTrue(r["belowPlan"] and r["belowHere"], r)
+        if w > 960:
+            self.assertTrue(r["planVisible"], r)
+
+    # --- every state of the card -------------------------------------------------------
+    def card_state(self, name, expect, widths=(FRAME, (390, 844))):
+        for w, h in widths:
+            with self.subTest(state=name, width=w):
+                self.size(w, h)
+                card = self.open("/vacation_mode/", "#li-slot #livedin")
+                self.assertIn(expect, card.text)
+                self.layout_ok(f"{name} {w}")
+                self.tags_ok(f"{name} {w}")
+                self.placed_ok(w)
+                self.shot(f"state_{name}", w, h)
+        return card
+
+    def test_state_not_set_up(self):
+        self.allow()
+        self.card_state("not_set_up", "no lights are set up")
+
+    def test_state_waiting_not_away(self):
+        self.ha.occupancy("home")
+        self.bm_status["occupancy"] = "home"
+        self.evening(18, 0)
+        self.card_state("waiting", "Waiting")
+
+    def test_state_paused(self):
+        self.enable(plan.default_slots())
+        self.run_until(18, 0)
+        self.ha.occupancy("away", flag="off")
+        self.run_until(18, 31, start=self.at(18, 30))
+        self.card_state("paused", "Paused")
+
+    def test_state_ha_down(self):
+        self.evening()
+        self.ha.down = True
+        self.run_until(19, 9, start=self.at(19, 3))
+        self.card_state("ha_down", "Can’t reach the lights")
+
+    def test_state_not_confirmed_on(self):
+        self.ha.ignore.add("light.dining_room_chandelier")
+        self.evening()
+        card = self.card_state("not_confirmed_on", "Not confirmed")
+        for w, h in ((1440, 900), (1024, 768)):
+            self.size(w, h)
+            self.open("/vacation_mode/", "#li-slot #livedin")
+            self.layout_ok(f"not confirmed {w}")
+            self.tags_ok(f"not confirmed {w}")
+        return card
+
+    def test_state_not_confirmed_off(self):
+        self.enable(plan.default_slots())
+        self.run_until(19, 1)
+        self.ha.ignore.add("light.dining_room_chandelier")
+        self.run_until(2, 3, next_day=True, start=self.at(19, 3), step=timedelta(minutes=5))
+        self.card_state("not_confirmed_off", "may still be on")
+
+    def test_state_done(self):
+        self.enable(plan.default_slots())
+        self.run_until(1, 1, next_day=True, step=timedelta(minutes=5))
+        self.card_state("done", "Done for tonight")
+
+    def test_state_preheat(self):
+        self.evening()
+        self.ha.occupancy("preheat", flag="on")
+        self.bm_status["occupancy"] = "preheat"
+        self.run_until(19, 5, start=self.at(19, 3))
+        self.card_state("preheat", "Preheat")
+
+    def test_state_home_mid_evening(self):
+        self.evening()
+        self.ha.occupancy("home")
+        self.bm_status["occupancy"] = "home"
+        self.run_until(19, 5, start=self.at(19, 3))
+        self.card_state("home", "Stopped: lodge is Home")
+
+    def test_state_tz(self):
+        self.enable(plan.default_slots())
+        self.zone = clock.TzError("not_set")
+        self.card_state("tz", "Can’t plan tonight")
+
+    def test_state_changed_outside(self):
+        self.evening()
+        self.ha.touch("light.dining_room_chandelier", brightness=230)
+        self.run_until(21, 1, start=self.at(19, 3), step=timedelta(minutes=5))
+        self.card_state("changed", "changed outside the routine")
+
+    def test_state_lights_unreadable(self):
+        self.grants_unreadable()
+        card = self.card_state("unreadable", "Can’t read the lights this app may use - try again.")
+        self.assertFalse(card.find_element(By.CSS_SELECTOR, "[data-li-toggle]").is_enabled())
+
+    def test_state_builtin(self):
+        """With the built-in steps the Vacation Mode page is the built-in one, which has
+        no card; Settings says why nothing turns on."""
+        self.modes_url = ""
+        self.enable(plan.default_slots())
+        for w, h in (FRAME, (390, 844)):
+            with self.subTest(width=w):
+                self.size(w, h)
+                self.open("/vacation_mode/", "#action-btn")
+                self.assertEqual(self.driver.find_elements(By.ID, "livedin"), [])
+                self.shot("state_builtin_page", w, h)
+                page = self.open("/vacation_mode/lights/", "#li-settings")
+                self.assertIn("It needs the lodge’s mode service (AppDaemon)", page.text)
+                self.layout_ok(f"builtin settings {w}")
+                self.shot("state_builtin_settings", w, h)

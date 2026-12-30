@@ -1,0 +1,226 @@
+{
+ "recorded_from": "Sun Peaks Home Assistant 192.168.10.212 (read-only template API): the lights' devices and their areas",
+ "entities": [
+  {
+   "entity_id": "light.basement_game_area_main_lights",
+   "device_id": "a82998f692047bf405aa4e74dc3f9011",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.bunk_with_queen_bedroom_main_lights",
+   "device_id": "9ba02c1d2a573da820b26fdeeb3a19d2",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.dining_room_ap_led",
+   "device_id": "74bbca6bde23e5f1c30fa3c677dfa96e",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.dining_room_chandelier",
+   "device_id": "2ea4955f807047cae1f1e385e3c1ebff",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.double_bunk_bedroom_main_lights",
+   "device_id": "3d3255752cb5a6e593562c49ab6fb480",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.hot_tub_light",
+   "device_id": "a24f0f48e3a062d31841e7602de80f7b",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.house",
+   "device_id": "fa8f570ab19012ca2bd25ad19f6bd45a",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.kids_bathroom_main_lights",
+   "device_id": "c28b9237dfe925d7c090ea37a46593d6",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.kitchen_island_pendants",
+   "device_id": "142c56b924ae77469dcada0ec9db87ae",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.kitchen_main_lights",
+   "device_id": "f42874f5af3a9dfad1aa7f0cc5555ab2",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.kitchen_shelf_lights",
+   "device_id": "feaeac2598e36eb80a901eaaa9fd4710",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.living_room_fireplace_top_light",
+   "device_id": "3218d5035057aa1accc5904f3ce35db5",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.living_room_main_lights",
+   "device_id": "f5cb9e56e6cc1c7f61703c8bfe3225f4",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.master_bathroom_main_lights",
+   "device_id": "d84a83100b882fbce21edf5c21c1a440",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.master_bedroom_left_reading_light",
+   "device_id": "13ae77aab62165b1c3ddfadef43b3378",
+   "area_id": null
+  },
+  {
+   "entity_id": "light.master_bedroom_main_lights",
+   "device_id": "85e93d72c2ce94d724d41f8af7a00a74",
+   "area_id": null
+  }
+ ],
+ "devices": [
+  {
+   "id": "a82998f692047bf405aa4e74dc3f9011",
+   "name": "Basement Game Area Main Lights",
+   "name_by_user": null,
+   "area_id": "basement_game_area"
+  },
+  {
+   "id": "9ba02c1d2a573da820b26fdeeb3a19d2",
+   "name": "Bunk With Queen Bedroom Main Lights",
+   "name_by_user": null,
+   "area_id": "bunk_with_queen_bedroom"
+  },
+  {
+   "id": "74bbca6bde23e5f1c30fa3c677dfa96e",
+   "name": "Dining Room AP",
+   "name_by_user": null,
+   "area_id": null
+  },
+  {
+   "id": "2ea4955f807047cae1f1e385e3c1ebff",
+   "name": "Dining Room Chandelier",
+   "name_by_user": null,
+   "area_id": "dining_room"
+  },
+  {
+   "id": "3d3255752cb5a6e593562c49ab6fb480",
+   "name": "Double Bunk Bedroom Main Lights",
+   "name_by_user": null,
+   "area_id": "double_bunk_room_bedroom"
+  },
+  {
+   "id": "a24f0f48e3a062d31841e7602de80f7b",
+   "name": "Black Diamond Lodge",
+   "name_by_user": null,
+   "area_id": "exterior"
+  },
+  {
+   "id": "fa8f570ab19012ca2bd25ad19f6bd45a",
+   "name": "BDL-Gemstone",
+   "name_by_user": null,
+   "area_id": "exterior"
+  },
+  {
+   "id": "c28b9237dfe925d7c090ea37a46593d6",
+   "name": "Kids Bathroom Main Lights",
+   "name_by_user": null,
+   "area_id": "kids_bathroom"
+  },
+  {
+   "id": "142c56b924ae77469dcada0ec9db87ae",
+   "name": "Kitchen Island Pendants",
+   "name_by_user": null,
+   "area_id": "kitchen"
+  },
+  {
+   "id": "f42874f5af3a9dfad1aa7f0cc5555ab2",
+   "name": "Kitchen Main Lights",
+   "name_by_user": null,
+   "area_id": "kitchen"
+  },
+  {
+   "id": "feaeac2598e36eb80a901eaaa9fd4710",
+   "name": "Kitchen Shelf Lights",
+   "name_by_user": null,
+   "area_id": "kitchen"
+  },
+  {
+   "id": "3218d5035057aa1accc5904f3ce35db5",
+   "name": "Living Room Fireplace",
+   "name_by_user": null,
+   "area_id": "living_room"
+  },
+  {
+   "id": "f5cb9e56e6cc1c7f61703c8bfe3225f4",
+   "name": "Living Room Main Lights",
+   "name_by_user": null,
+   "area_id": "living_room"
+  },
+  {
+   "id": "d84a83100b882fbce21edf5c21c1a440",
+   "name": "Master Bathroom Main Lights",
+   "name_by_user": null,
+   "area_id": "master_bathroom"
+  },
+  {
+   "id": "13ae77aab62165b1c3ddfadef43b3378",
+   "name": "Master Bedroom Left Reading Light",
+   "name_by_user": null,
+   "area_id": "master_bedroom"
+  },
+  {
+   "id": "85e93d72c2ce94d724d41f8af7a00a74",
+   "name": "Master Bedroom Main Lights",
+   "name_by_user": null,
+   "area_id": "master_bedroom"
+  }
+ ],
+ "areas": [
+  {
+   "area_id": "basement_game_area",
+   "name": "Basement Game Area"
+  },
+  {
+   "area_id": "bunk_with_queen_bedroom",
+   "name": "Bunk With Queen Bedroom"
+  },
+  {
+   "area_id": "dining_room",
+   "name": "Dining Room"
+  },
+  {
+   "area_id": "double_bunk_room_bedroom",
+   "name": "Double Bunk Room Bedroom"
+  },
+  {
+   "area_id": "exterior",
+   "name": "Exterior"
+  },
+  {
+   "area_id": "kids_bathroom",
+   "name": "Kids Bathroom"
+  },
+  {
+   "area_id": "kitchen",
+   "name": "Kitchen"
+  },
+  {
+   "area_id": "living_room",
+   "name": "Living Room"
+  },
+  {
+   "area_id": "master_bathroom",
+   "name": "Master Bathroom"
+  },
+  {
+   "area_id": "master_bedroom",
+   "name": "Master Bedroom"
+  }
+ ],
+ "unit_system": {}
+}

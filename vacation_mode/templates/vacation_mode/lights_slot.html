@@ -13,7 +13,7 @@
         <p>Lights go off when the {{ slot_word }} ends. A {{ slot_word }} is skipped if it’s still light out when it would start.</p>
     </div></div>
 
-    <form method="post" id="li-form" novalidate{% if failed %} data-dirty{% endif %}
+    <form method="post" id="li-form" novalidate{% if failed %} data-dirty data-problems="{{ ed.problem_count }}"{% endif %}
           data-check="{% url 'vacation_mode_lights_check' %}" data-sid="{% if not ed.is_new %}{{ ed.slot.id }}{% endif %}">
         {% csrf_token %}
         <input type="hidden" name="sid" value="{% if not ed.is_new %}{{ ed.slot.id }}{% endif %}" data-clean>
@@ -52,10 +52,12 @@
                         <option value="end"{% if ed.edge == 'end' %} selected{% endif %}>ends</option>
                         <option value="start"{% if ed.edge == 'start' %} selected{% endif %}>starts</option>
                     </select>
+                    <span class="li-nw">
                     <input class="hst-in num{% if ed.field_errors.after %} bad{% endif %}" type="text" inputmode="numeric" name="gap_min" value="{{ ed.gap.0|default_if_none:'' }}" aria-label="At least, minutes later">
                     <span class="hst-unit">to</span>
                     <input class="hst-in num{% if ed.field_errors.after %} bad{% endif %}" type="text" inputmode="numeric" name="gap_max" value="{{ ed.gap.1|default_if_none:'' }}" aria-label="At most, minutes later">
                     <span class="hst-unit">min later</span>
+                    </span>
                 </div>
             </div>
             <div class="hst-row">
@@ -87,6 +89,7 @@
                         {% if li.lost %}<small class="wn">Isn’t allowed any more, so it’s skipped. <a class="lk" target="_top" href="{{ ed.hub_manage }}">Choose lights ›</a></small>
                         {% elif li.also %}<small data-also{% if li.errors %} hidden{% endif %}>Also in {{ li.also }}</small>{% endif %}
                         <small class="err" data-err-light="{{ li.entity_id }}"{% if not li.errors %} hidden{% endif %}>{% for e in li.errors %}{{ e }} {% endfor %}</small>
+                        {% if not li.dimmable %}<small class="li-onoff2">On (not dimmable)</small>{% endif %}
                     </span></label>
                 {% if li.dimmable %}
                 <input type="hidden" name="pct:{{ li.entity_id }}" value="{{ li.pct }}">
@@ -117,16 +120,17 @@
                     <button type="button" class="bdh-hold" id="li-remove" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger"
                             data-hold-pending="Removing" data-url="{% url 'vacation_mode_lights_remove' ed.slot.id %}"
                             aria-describedby="li-rm-why"{% if ed.blocked_by %} disabled{% endif %}>
-                        <span class="lbl">Hold to remove {{ ed.slot.name }}</span></button>
+                        <span class="lbl">Remove {{ ed.slot.name }}</span></button>
                 </div>
             </div>
         </section>
         {% endif %}
 
-        <div class="li-savebar">
+        {# On an existing slot the bar shows from the first change; a new slot is unsaved from the start. #}
+        <div class="li-savebar"{% if not ed.is_new and not failed %} hidden{% endif %}>
             <span class="s" aria-live="polite">{% if failed %}<b>Not saved.</b> <span class="li-err">Fix {{ ed.problem_count }} problem{{ ed.problem_count|pluralize }} to save.</span>{% elif ed.is_new %}<b>New {{ slot_word }}.</b> Not saved yet.{% endif %}</span>
             <a class="hst-btn ghost" href="{% url 'vacation_mode_lights' %}">{% if ed.is_new %}Cancel{% else %}Discard{% endif %}</a>
-            <button type="submit" class="hst-btn" data-save{% if not ed.is_new and not failed %} disabled{% endif %}>Save</button>
+            <button type="submit" class="hst-btn" data-save{% if not ed.is_new and not failed %} disabled{% endif %}{% if failed %} aria-disabled="true"{% endif %}>Save</button>
         </div>
         <div class="li-barpad"></div>
     </form>

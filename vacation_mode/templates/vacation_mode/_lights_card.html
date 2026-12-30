@@ -29,7 +29,7 @@
         <span class="dot">{% if r.check %}<svg class="i"><use href="#li-check"/></svg>{% elif r.sun %}<svg class="i"><use href="#li-sun"/></svg>{% endif %}</span>
         <span class="tm">{{ r.time }}</span>
         <span class="nm"><b>{{ r.name }}</b><small>{{ r.small }}</small></span>
-        <span class="tg {{ r.tone }}">{{ r.tag }}</span>
+        <span class="li-tag {{ r.tone }}">{{ r.tag }}</span>
         {% for f in r.flags %}
         <span class="flag {{ f.tone }}"><svg class="i"><use href="#li-{% if f.tone == 'wn' %}warn{% else %}info{% endif %}"/></svg><span>{{ f.text }}{% if f.link %} <a {% if f.top %}target="_top" {% endif %}href="{{ f.href }}">{{ f.link }}</a>{% endif %}</span></span>
         {% endfor %}

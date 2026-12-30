@@ -24,6 +24,8 @@ MODES_URL = "http://192.168.10.217:5050/api/appdaemon/bdl_modes"
 PICK = "pick:light.*"
 
 FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "sp_states.json").read_text())["states"]
+# The lights' devices and areas, recorded at Sun Peaks (areas sit on the devices).
+REGISTRY = json.loads((Path(__file__).parent / "fixtures" / "sp_registry.json").read_text())
 
 # Recorded light kinds: a Lutron dimmer, an on/off-only light, an RGB light.
 DIMMER = "light.kitchen_main_lights"
@@ -204,6 +206,7 @@ class LightsSetup:
         self.addCleanup(self.broker.stop)
         if self.picks:
             self.broker.pick(PICK, *self.picks)
+        self.broker.registry = {k: copy.deepcopy(v) for k, v in REGISTRY.items() if k != "recorded_from"}
         self.ha = FakeHA(self.broker)
         self.ha.occupancy("away")
         self.ha.sun("below_horizon")

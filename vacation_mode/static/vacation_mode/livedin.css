@@ -5,6 +5,8 @@
     stroke-linecap: round; stroke-linejoin: round; flex: none; }
 
 /* --- the card ------------------------------------------------------------------- */
+/* Its rows follow the card's own width (it sits in a narrow column), not the window's. */
+.li-card { container-type: inline-size; }
 .li-card .li-head { display: flex; align-items: center; gap: 12px; }
 .li-card .li-head h3 { flex: 1; min-width: 0; margin: 0; font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 12px; }
 .li-card .li-head .ic { width: 40px; height: 40px; border-radius: 13px; display: grid; place-items: center;
@@ -29,7 +31,7 @@
     background: rgba(255,196,137,.10); border: 1px solid rgba(255,196,137,.28); color: #ffe2c4; font-size: 15px; }
 .li-onnow b { color: var(--li-amb2); font-weight: 600; }
 .li-lbl { font-size: 12px; letter-spacing: .14em; color: var(--li-dim); font-weight: 600; margin: 18px 0 8px; text-transform: uppercase; }
-.li-row { display: grid; grid-template-columns: 26px 78px minmax(0,1fr) auto; gap: 4px 12px; align-items: start; padding: 10px 0;
+.li-row { display: grid; grid-template-columns: 26px 78px minmax(0,1fr) max-content; gap: 4px 12px; align-items: start; padding: 10px 0;
     border-bottom: 1px solid rgba(255,255,255,.05); font-size: 15.5px; }
 .li-row:last-child { border-bottom: 0; }
 .li-row .dot { width: 22px; height: 22px; border-radius: 50%; margin-top: 1px; display: grid; place-items: center;
@@ -42,9 +44,12 @@
 .li-row.now .tm { color: var(--li-amb2); font-weight: 600; }
 .li-row .nm { min-width: 0; } .li-row .nm b { font-weight: 600; }
 .li-row .nm small { display: block; color: var(--li-mut); font-size: 14px; margin-top: 2px; line-height: 1.35; }
-.li-scope .tg, .li-card .tg { font-size: 13.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
-.tg.ok { background: rgba(76,195,138,.14); color: var(--li-grn2); } .tg.go { background: rgba(242,166,90,.16); color: var(--li-amb2); }
-.tg.cx { background: rgba(255,255,255,.06); color: var(--li-mut); } .tg.wn { background: rgba(251,146,60,.14); color: var(--li-warn); }
+.li-scope .li-tag, .li-card .li-tag { font-size: 13.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px; white-space: nowrap;
+    flex: none; box-sizing: border-box; }
+/* The tag's right edge lines up with the switch's. (Not .tg: the Vacation Mode page uses that.) */
+.li-row .li-tag { justify-self: end; }
+.li-tag.ok { background: rgba(76,195,138,.14); color: var(--li-grn2); } .li-tag.go { background: rgba(242,166,90,.16); color: var(--li-amb2); }
+.li-tag.cx { background: rgba(255,255,255,.06); color: var(--li-mut); } .li-tag.wn { background: rgba(251,146,60,.14); color: var(--li-warn); }
 .li-row .flag { grid-column: 3 / 5; display: flex; gap: 8px; align-items: flex-start; font-size: 14px; line-height: 1.35; color: var(--li-mut); }
 .li-row .flag.wn { color: var(--li-warn); } .li-row .flag svg.i { width: 17px; height: 17px; margin-top: 1px; }
 .li-note { display: flex; gap: 12px; align-items: flex-start; padding: 12px 16px; border-radius: 14px; font-size: 15px;
@@ -101,6 +106,8 @@
 .li-light input[type=checkbox] { width: 24px; height: 24px; accent-color: var(--li-acc); flex: none; margin: 0; cursor: pointer; }
 .li-light .t { min-width: 0; } .li-light .t small { display: block; color: var(--li-mut); font-size: 13.5px; margin-top: 2px; line-height: 1.35; }
 .li-light .t small.wn { color: var(--li-warn); } .li-light .t small.err { color: var(--li-red2); }
+.li-light .t small.li-onoff2 { display: none; }
+.li-nw { display: inline-flex; align-items: center; gap: inherit; white-space: nowrap; }
 .li-light.off .li-step, .li-light.off .li-onoff { visibility: hidden; }
 .li-step { display: inline-flex; align-items: center; border: 1px solid var(--li-line); border-radius: 12px; background: var(--card2, #1d2b45); overflow: hidden; }
 .li-step button { width: 48px; height: 48px; border: 0; background: none; color: var(--fg, #eef3fa); font-size: 22px; cursor: pointer;
@@ -131,12 +138,22 @@
     .li-scope .hst-row .ctl { width: 100%; }
     .li-scope .hst-in.txt { width: 100%; }
 }
-@media (max-width: 600px) {
-    .li-row { grid-template-columns: 26px minmax(0,1fr) auto; }
+/* A narrow card (a phone, or the right-hand column): time and tag, then the slot, then its lights. */
+@container (max-width: 520px) {
+    .li-row { grid-template-columns: 26px minmax(0,1fr) max-content; }
     .li-row .tm { grid-column: 2; grid-row: 1; }
     .li-row .nm { grid-column: 2 / 4; }
-    .li-row .tg { grid-column: 3; grid-row: 1; justify-self: end; }
+    .li-row .li-tag { grid-column: 3; grid-row: 1; justify-self: end; }
     .li-row .flag { grid-column: 2 / 4; }
+}
+@media (max-width: 600px) {
+    /* Slot editor: after [slot] / [starts|ends] / [0] to [5] min later, each on its own line. */
+    .li-scope [data-mode=after] .hst-in.sel:not(.edge) { width: 100%; }
+    .li-scope [data-mode=after] .li-nw { flex-basis: 100%; }
+    /* "On (not dimmable)" goes under the name, like "Also in". */
+    .li-light .li-onoff { display: none; }
+    .li-light .t small.li-onoff2 { display: block; }
+    .li-light.off .t small.li-onoff2 { display: none; }
     .li-gantt-card { display: none; }
     .li-light.off .li-step, .li-light.off .li-onoff { display: none; }
     .li-slot { padding: 14px 16px; } .li-light { padding: 8px 16px; } .li-grph { padding-left: 16px; padding-right: 16px; }

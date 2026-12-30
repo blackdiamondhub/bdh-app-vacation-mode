@@ -44,6 +44,7 @@
 
     .grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 20px; margin-top: 16px; align-items: start; }
     .col { display: grid; gap: 20px; }
+    #li-slot:empty { display: none; }
     .card { background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 20px 24px; color: var(--fg); }
     .card h3 { margin: 0; font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 12px; }
     .card h3 .ic { width: 40px; height: 40px; border-radius: 13px; display: grid; place-items: center; font-size: 17px;
@@ -186,7 +187,9 @@
     const csrfToken = '{{ csrf_token }}';
     const PREHEAT = {{ preheat_enabled|yesno:"true,false" }};
     const ALLOW_DRY = {{ allow_dry_run|yesno:"true,false" }};
-    // Where the Presence lighting card goes: under the left column's first card.
+    // Where the Presence lighting card goes: last card in the right-hand column (after
+    // "Here now?" and history, above Dry run), so it never sits above a mode's main card.
+    // One column on phones keeps that order: after "Plan an arrival" and the other cards.
     const LI_SLOT = '<div id="li-slot"></div>';
     let status = JSON.parse(document.getElementById('bm-status').textContent);
     const previews = JSON.parse(document.getElementById('bm-previews').textContent);
@@ -439,7 +442,7 @@
         }
         const bar = op.kind === 'home' ? ' grn' : op.kind === 'vacation' ? ' ind' : '';
         h += `<div class="grid"><div class="col"><div class="card c-amb"><h3><span class="ic"><i class="fas fa-list-check"></i></span>Progress</h3>
-              <div class="prog${bar}"><div style="width:${pct}%"></div></div>${liveTimeline(op)}</div>${LI_SLOT}</div><div class="col">`;
+              <div class="prog${bar}"><div style="width:${pct}%"></div></div>${liveTimeline(op)}</div></div><div class="col">`;
         if (op.kind === 'preheat') {
             h += '<div class="card c-amb"><h3><span class="ic"><i class="fas fa-sliders"></i></span>Change plans</h3>';
             if (editingArrival) {
@@ -458,7 +461,7 @@
                   <div class="stack">${armBtn('cancel', 'b-gh', 'fa-ban', 'Stop', "()=>send('cancel')")}</div>
                   <p class="sub" style="margin-top:14px">Stopping leaves everything as it is now.</p></div>`;
         }
-        return h + historyCard() + '</div></div>';
+        return h + historyCard() + LI_SLOT + '</div></div>';
     }
 
     function renderHome() {
@@ -469,8 +472,8 @@
               <p class="sub">Sets the lodge back for an empty house. Switch off anything you want left as it is.</p>
               <div class="lbl">${plural(n.all, 'step')}</div>${toggles(previews.vacation || [], 'vacation')}
               <div class="foot">${armBtn('vacation', 'b-ind', 'fa-plane-departure', 'Start vacation mode', "()=>startNow('vacation')")}
-              <span class="note">${n.all - n.on ? plural(n.all - n.on, 'step') + ' switched off · ' : ''}Tap twice to confirm</span></div></div>${LI_SLOT}</div>
-              <div class="col">${historyCard()}${dryToggle()}</div></div>`;
+              <span class="note">${n.all - n.on ? plural(n.all - n.on, 'step') + ' switched off · ' : ''}Tap twice to confirm</span></div></div></div>
+              <div class="col">${historyCard()}${LI_SLOT}${dryToggle()}</div></div>`;
         return h;
     }
 
@@ -484,12 +487,12 @@
               ${PREHEAT ? '' : `<div class="lbl">${plural(n.all, 'step')}</div>${toggles(previews.home || [], 'home')}`}
               <div class="foot" style="margin-top:18px"><button type="button" class="btn b-grn" onclick="startNow('home')" ${busy || !n.on ? 'disabled' : ''}><i class="fas fa-house"></i>Open the lodge now</button></div></div>`;
         if (PREHEAT) {
-            h += `<div class="col">${LI_SLOT}<div class="card c-amb"><h3><span class="ic"><i class="fas fa-calendar-check"></i></span>Plan an arrival</h3>
+            h += `<div class="col"><div class="card c-amb"><h3><span class="ic"><i class="fas fa-calendar-check"></i></span>Plan an arrival</h3>
                   <p class="sub">Pick when you'll get here. The lodge warms up in stages so it's ready when you walk in.</p>
                   ${pickerHtml()}<div class="tl" id="plan-tl">${planTimeline()}</div><div class="foot" id="plan-foot">${planFoot()}</div></div></div>
-                  <div class="col">${here}${historyCard()}${dryToggle()}</div>`;
+                  <div class="col">${here}${historyCard()}${LI_SLOT}${dryToggle()}</div>`;
         } else {
-            h += `<div class="col">${LI_SLOT}${here}</div><div class="col">${historyCard()}${dryToggle()}</div>`;
+            h += `<div class="col">${here}</div><div class="col">${historyCard()}${LI_SLOT}${dryToggle()}</div>`;
         }
         return h + '</div>';
     }

@@ -65,8 +65,19 @@
         var save = form.querySelector('[data-save]');
         var sum = form.querySelector('.li-savebar .s');
         var usually = document.getElementById('li-usually');
-        var problems = form.hasAttribute('data-dirty') ? -1 : 0;
+        var bar = form.querySelector('.li-savebar');
+        // A failed save starts with the server's count; Save looks disabled until it's 0.
+        var problems = form.hasAttribute('data-dirty') ? (parseInt(form.getAttribute('data-problems'), 10) || 0) : 0;
         var startSum = sum.innerHTML;
+        var failed = form.hasAttribute('data-dirty');
+        function blocked() {
+            if (problems > 0) save.setAttribute('aria-disabled', 'true');
+            else save.removeAttribute('aria-disabled');
+        }
+        // An existing slot's bar appears with the first change (the back link is the way out before that).
+        function reveal() { if (bar.hidden) bar.hidden = false; }
+        form.addEventListener('input', reveal);
+        form.addEventListener('change', reveal);
 
         // Starts: at a time / after a slot.
         function syncMode() {
@@ -132,8 +143,9 @@
             });
             usually.textContent = d.usually || '';
             problems = d.count;
+            blocked();
             if (problems) {
-                sum.innerHTML = '<b>Unsaved changes.</b> <span class="li-err"></span>';
+                sum.innerHTML = '<b>' + (failed ? 'Not saved.' : 'Unsaved changes.') + '</b> <span class="li-err"></span>';
                 sum.querySelector('.li-err').textContent = 'Fix ' + problems + ' problem' + (problems === 1 ? '' : 's') + ' to save.';
             } else {
                 sum.innerHTML = save.disabled ? startSum : '<b>Unsaved changes.</b>';
@@ -159,6 +171,7 @@
                 toast('Fix ' + problems + ' problem' + (problems === 1 ? '' : 's') + ' to save.', 'warning');
             }
         });
+        blocked();
         // In the hub's own Settings shell its floating bar is the only one.
         if (document.getElementById('hst-dirty')) document.body.classList.add('li-nobar');
         syncMode();
