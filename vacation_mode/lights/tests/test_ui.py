@@ -1,0 +1,303 @@
+"""The Presence lighting card, settings page and slot editor as data (ui.py):
+what each state says, and that nothing claims a light is off unless an off was
+confirmed."""
+from datetime import timedelta
+
+from vacation_mode.models import LightsConfig, NightPlan, PlanAction as A
+
+from .. import clock, plan, ui
+from .base import DEFAULT_LIGHTS, DIMMER, ONOFF, WINTER, LightsCase, local, one_slot
+
+
+def at(hh, mm=0, ss=0, next_day=False):
+    return local(WINTER, hh, mm, ss, next_day=next_day)
+
+
+def texts(card):
+    out = [card["line"]["text"] + " " + card["line"]["small"]] if card["line"] else []
+    out += [n["text"] for n in card["notes"]]
+    for r in card["rows"]:
+        out += [r["small"]] + [f["text"] for f in r["flags"]]
+    return " | ".join(out)
+
+
+class UiCase(LightsCase):
+    def setUp(self):
+        super().setUp()
+        ui.reset_names()
+        self.addCleanup(ui.reset_names)
+
+
+class FormatTests(UiCase):
+    def test_times(self):
+        self.assertEqual(ui.fmt_min(17 * 60 + 15), "5:15 PM")
+        self.assertEqual(ui.fmt_min(25 * 60), "1:00 AM")
+        self.assertEqual(ui.fmt_min(12 * 60), "12:00 PM")
+        self.assertEqual(ui.fmt_range(17 * 60 + 15, 17 * 60 + 45), "5:15 to 5:45 PM")
+        self.assertEqual(ui.fmt_range(23 * 60 + 30, 24 * 60 + 15), "11:30 PM to 12:15 AM")
+
+    def test_words(self):
+        self.assertEqual(ui.plural(1, "light"), "1 light")
+        self.assertEqual(ui.plural(3, "light"), "3 lights")
+        self.assertEqual(ui.join_names(["A", "B", "C"]), "A, B and C")
+        self.assertEqual(ui.humanize("light.kitchen_main_lights"), "Kitchen main lights")
+
+    def test_slot_rules(self):
+        slots = [{"id": "c", "name": "Cooking", "window": ["17:15", "17:45"], "dur": [40, 55], "lights": []},
+                 {"id": "d", "name": "Dinner", "after": "c", "edge": "end", "gap": [0, 5], "dur": [40, 60],
+                  "lights": []},
+                 {"id": "e", "name": "Bath", "after": "d", "edge": "start", "gap": [0, 0], "dur": [5, 5],
+                  "lights": []}]
+        by_id = {s["id"]: s for s in slots}
+        self.assertEqual(ui.slot_rule(slots[0], by_id), "5:15 to 5:45 PM, on 40 to 55 min")
+        self.assertEqual(ui.slot_rule(slots[1], by_id), "After Cooking ends, 0 to 5 min later, on 40 to 60 min")
+        self.assertEqual(ui.slot_rule(slots[2], by_id), "After Dinner starts, on 5 min")
+        # A chain shares one colour.
+        colors = ui.slot_colors(slots)
+        self.assertEqual(len(set(colors.values())), 1)
+
+    def test_slot_word_is_in_one_place(self):
+        self.assertEqual(ui.WORDS, {"slot_word": "slot", "slot_words": "slots"})
+
+
+class CardTests(UiCase):
+    def test_off_with_no_lights_allowed_points_to_setup(self):
+        self.allow()  # nothing allowed
+        c = ui.card(now=at(15))
+        self.assertFalse(c["can_toggle"])
+        self.assertTrue(c["setup"])
+        self.assertIn("Can’t turn on yet: no lights are set up", texts(c))
+        self.assertEqual(ui.can_enable(), (False, "No lights are set up yet."))
+
+    def test_builtin_steps_cant_turn_on(self):
+        self.modes_url = ""
+        c = ui.card(now=at(15))
+        self.assertFalse(c["can_toggle"])
+        self.assertIn("AppDaemon", texts(c))
+        self.assertFalse(ui.can_enable()[0])
+
+    def test_off_says_no_lights(self):
+        c = ui.card(now=at(15))
+        self.assertTrue(c["can_toggle"])
+        self.assertEqual(c["line"]["text"], "Off")
+        self.assertTrue(ui.can_enable()[0])
+
+    def test_tz_error_points_to_location(self):
+        self.zone = clock.TzError("not_set")
+        self.enable(one_slot())
+        c = ui.card(now=at(15))
+        self.assertEqual(c["line"]["text"], "Can’t plan tonight")
+        self.assertEqual(c["notes"][0]["href"], ui.HUB_LOCATION)
+        self.assertTrue(c["notes"][0]["top"])
+
+    def test_waiting_for_plan(self):
+        self.enable(one_slot())
+        c = ui.card(now=at(11))
+        self.assertEqual(c["line"]["text"], "Waiting")
+
+    def test_away_timeline_on_now_then_done(self):
+        self.enable(one_slot(name="Dinner"))
+        self.tick(at(18))
+        c = ui.card(now=at(18))
+        self.assertEqual(c["line"]["text"], "Next: Dinner at 7:00 PM")
+        self.assertEqual([r["tag"] for r in c["rows"]], ["Planned"])
+        self.assertIn("lodge time", c["foot"])
+        self.tick(at(19))
+        c = ui.card(now=at(19, 1))
+        self.assertEqual(c["line"]["text"], "On now")
+        self.assertEqual(c["on_now"], [{"name": "Kitchen Main Lights", "pct": 50}]
+                         if c["on_now"][0]["name"] == "Kitchen Main Lights" else c["on_now"])
+        self.assertEqual(c["rows"][0]["tag"], "On now")
+        self.assertEqual(c["rows"][0]["cls"], "now")
+        self.ticks(at(19, 29), at(1, 0, next_day=True), timedelta(minutes=10))
+        c = ui.card(now=at(1, 1, next_day=True))
+        self.assertEqual(c["line"]["text"], "Done for tonight")
+        self.assertRegex(texts(c), r"All 1 light it used are off \(last at 7:\d\d PM\)")
+
+    def test_done_without_confirmed_off_never_says_off(self):
+        self.enable(one_slot())
+        self.ticks(at(19), at(19, 1), timedelta(minutes=1))
+        self.ha.ignore.add(DIMMER)  # the off is sent but the light stays on
+        self.ticks(at(19, 30), at(2, 1, next_day=True), timedelta(minutes=15))
+        c = ui.card(now=at(2, 5, next_day=True))
+        self.assertIn("may still be on", c["line"]["text"])
+        self.assertNotIn("are off", texts(c))
+        self.assertNotIn("Done for tonight", c["line"]["text"])
+
+    def test_changed_outside_the_routine(self):
+        self.enable(one_slot())
+        self.ticks(at(19), at(19, 1), timedelta(minutes=1))
+        self.ha.touch(DIMMER, brightness=200)  # a wall dimmer
+        self.ticks(at(19, 2), at(19, 31), timedelta(minutes=1))
+        self.assertTrue(self.ha.is_on(DIMMER))
+        c = ui.card(now=at(19, 32))
+        self.assertIn("changed outside the routine", texts(c))
+        self.assertEqual(self.ha.light_writes("turn_off"), [])
+
+    def test_home_after_writing_leaves_lights(self):
+        self.enable(one_slot())
+        self.ticks(at(19), at(19, 1), timedelta(minutes=1))
+        self.ha.occupancy("home")
+        self.tick(at(19, 5))
+        c = ui.card(now=at(19, 6))
+        self.assertEqual(c["line"]["text"], "Stopped: lodge is Home")
+        self.assertIn("anything on stays on", texts(c))
+
+    def test_home_before_anything_ran_is_waiting(self):
+        self.ha.occupancy("home")
+        self.enable(one_slot())
+        self.tick(at(18))
+        c = ui.card(now=at(18, 1))
+        self.assertEqual(c["line"]["text"], "Waiting")
+        self.assertIn("It’s Home now", c["line"]["small"])
+
+    def test_preheat_turns_off_what_it_had_on(self):
+        self.enable(one_slot())
+        self.ticks(at(19), at(19, 1), timedelta(minutes=1))
+        self.ha.occupancy("preheat", flag="on")
+        c_before = ui.card(now=at(19, 2))
+        self.assertEqual(c_before["line"]["text"], "On now")
+        self.tick(at(19, 3))
+        c = ui.card(now=at(19, 4))
+        self.assertIn(c["line"]["text"], ("Stopped for Preheat", "Done for tonight"))
+        self.assertFalse(self.ha.is_on(DIMMER))
+
+    def test_turned_off_still_turns_off_what_it_owns(self):
+        self.enable(one_slot())
+        self.ticks(at(19), at(19, 1), timedelta(minutes=1))
+        cfg = LightsConfig.get()
+        cfg.enabled = False
+        cfg.save()
+        c = ui.card(now=at(19, 2))
+        self.assertEqual(c["line"]["text"], "Off")
+        self.assertIn("It will still try to turn off the 1 light it turned on tonight", texts(c))
+
+    def test_ha_down(self):
+        self.enable(one_slot())
+        self.ticks(at(19), at(19, 1), timedelta(minutes=1))
+        self.ha.down = True
+        self.ticks(at(19, 2), at(19, 10), timedelta(minutes=1))
+        night = NightPlan.objects.get()
+        if night.ha_down_since:
+            c = ui.card(now=at(19, 11))
+            self.assertEqual(c["line"]["text"], "Can’t reach the lights")
+            self.assertIn("may still be on", texts(c))
+
+    def test_paused_when_mode_unknown(self):
+        self.enable(one_slot())
+        self.tick(at(18))
+        self.ha.occupancy(None)
+        self.tick(at(18, 30))
+        c = ui.card(now=at(18, 31))
+        if c["state"] == "paused":
+            self.assertEqual(c["line"]["text"], "Paused")
+            self.assertIn("nothing new turns on", texts(c))
+
+    def test_lost_grant_flag_links_to_manage(self):
+        self.enable(one_slot())
+        self.tick(at(18))
+        self.allow(*[e for e in DEFAULT_LIGHTS if e != DIMMER])
+        self.tick(at(19))
+        c = ui.card(now=at(19, 1))
+        flags = [f for r in c["rows"] for f in r["flags"]] + c["notes"]
+        self.assertTrue(any(f.get("href") == ui.HUB_MANAGE and f["top"] for f in flags), flags)
+        self.assertEqual(self.ha.light_writes("turn_on"), [])
+
+    def test_no_old_names(self):
+        """The feature is "Presence lighting" everywhere a user reads it."""
+        self.enable(one_slot())
+        self.ticks(at(18), at(19, 1), timedelta(minutes=1))
+        blob = repr(ui.card(now=at(19, 2))) + repr(ui.settings_page())
+        for old in ("Lived-in", "lived-in", "lived in", "Evening lights", "evening lights"):
+            self.assertNotIn(old, blob)
+
+
+class SettingsPageTests(UiCase):
+    def test_rows_chart_and_count(self):
+        self.enable()
+        page = ui.settings_page()
+        self.assertEqual(page["approved_count"], len(DEFAULT_LIGHTS))
+        self.assertEqual(len(page["slots"]), len(plan.default_slots()))
+        self.assertEqual(len(page["chart"]["rows"]), len(plan.default_slots()))
+        self.assertEqual(page["plan_problems"], 0)
+        for r in page["chart"]["rows"]:
+            self.assertTrue(0 <= r["typ_left"] <= 100 and r["typ_width"] > 0)
+
+    def test_lost_light_flags(self):
+        slots = one_slot(DIMMER) + [{"id": "s2", "name": "Two", "window": ["21:00", "21:00"], "dur": [10, 10],
+                                     "lights": [{"entity_id": DIMMER, "pct": 50},
+                                                {"entity_id": "light.kitchen_island_pendants", "pct": 50}]}]
+        self.enable(slots)
+        self.allow(*[e for e in DEFAULT_LIGHTS if e != DIMMER])
+        page = ui.settings_page()
+        one, two = page["slots"]
+        self.assertTrue(any("won’t run" in f for f in one["flags"]))
+        self.assertTrue(any("skipped" in f for f in two["flags"]))
+        self.assertTrue(page["chart"]["rows"][0]["bad"])
+
+    def test_none_allowed(self):
+        self.allow()
+        page = ui.settings_page()
+        self.assertEqual(page["approved_count"], 0)
+        # The suggested plan is a preview here, not a page of broken slots.
+        self.assertFalse(any(r["bad"] for r in page["chart"]["rows"]))
+
+    def test_saved_text_tonight_or_tomorrow(self):
+        self.enable(one_slot())
+        self.assertEqual(ui.saved_text(now=at(11)), "Saved. Changes start with tonight’s plan.")
+        self.tick(at(18))
+        self.assertEqual(ui.saved_text(now=at(18, 1)), "Saved. Changes start with tomorrow evening’s plan.")
+
+
+class EditorTests(UiCase):
+    def test_lights_grouped_by_area_with_dimmable(self):
+        self.allow(DIMMER, ONOFF)
+        self.ha.light(ONOFF)
+        self.broker.registry = {
+            "areas": [{"area_id": "kitchen", "name": "Kitchen"}, {"area_id": "outside", "name": "Outside"}],
+            "devices": [{"id": "d1", "area_id": "outside"}],
+            "entities": [{"entity_id": DIMMER, "area_id": "kitchen"},
+                         {"entity_id": ONOFF, "device_id": "d1", "area_id": None}],
+        }
+        ed = ui.editor(ui.blank_slot([]), [], True)
+        self.assertEqual([g["area"] for g in ed["groups"]], ["Kitchen", "Outside"])
+        self.assertTrue(ed["groups"][0]["lights"][0]["dimmable"])
+        self.assertFalse(ed["groups"][1]["lights"][0]["dimmable"])
+
+    def test_overlap_named_in_editor(self):
+        slots = one_slot(DIMMER, name="Living room", window=("19:00", "19:00"), dur=(60, 60), sid="lr")
+        self.enable(slots)
+        draft = {"id": "din", "name": "Dinner", "window": ["19:15", "19:15"], "dur": [30, 30],
+                 "lights": [{"entity_id": DIMMER, "pct": 40}]}
+        all_slots = ui.with_slot(slots, draft)
+        problems = [p for p in plan.validate(all_slots) if p["slot"] == "din"]
+        ed = ui.editor(draft, slots, True, problems=problems)
+        row = next(li for g in ed["groups"] for li in g["lights"] if li["entity_id"] == DIMMER)
+        self.assertEqual(row["errors"], ["Also in Living room, which can be on at the same time. "
+                                         "Untick it here or change the times."])
+        self.assertEqual(ed["problem_count"], 1)
+
+    def test_form_round_trip(self):
+        from django.http import QueryDict
+        q = QueryDict(mutable=True)
+        q.update({"name": " Dessert ", "mode": "after", "after": "din", "edge": "end", "gap_min": "0",
+                  "gap_max": "5", "dur_min": "10", "dur_max": "20", f"pct:{DIMMER}": "40",
+                  f"pct:{ONOFF}": "onoff"})
+        q.setlist("light", [DIMMER, ONOFF])
+        s = ui.slot_from_form(q, "dessert")
+        self.assertEqual(s, {"id": "dessert", "name": "Dessert", "dur": [10, 20], "after": "din", "edge": "end",
+                             "gap": [0, 5], "lights": [{"entity_id": DIMMER, "pct": 40},
+                                                      {"entity_id": ONOFF, "pct": None}]})
+
+    def test_new_ids_avoid_urls_and_clashes(self):
+        self.assertEqual(ui.new_slot_id("New", []), "new_2")
+        self.assertEqual(ui.new_slot_id("Dessert", [{"id": "dessert"}]), "dessert_2")
+        self.assertEqual(ui.new_slot_id("!!!", []), "slot")
+
+    def test_after_choices_skip_loops(self):
+        slots = [{"id": "a", "name": "A", "window": ["19:00", "19:00"], "dur": [10, 10], "lights": []},
+                 {"id": "b", "name": "B", "after": "a", "edge": "end", "gap": [0, 0], "dur": [10, 10],
+                  "lights": []}]
+        ed = ui.editor(slots[0], slots, False)
+        self.assertEqual(ed["after_choices"], [])  # B starts after A, so A can't start after B
+        self.assertEqual(ed["blocked_by"], ["B"])

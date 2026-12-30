@@ -1,0 +1,46 @@
+{# The Presence lighting card's inside (vacation_mode.lights.ui.card). The Vacation Mode page polls it. #}
+<div class="li-head">
+    <h3><span class="ic"><svg class="i"><use href="#li-bulb"/></svg></span><span id="li-title">Presence lighting</span></h3>
+    <button type="button" class="li-tog{% if li.enabled %} on{% endif %}" role="switch" aria-labelledby="li-title"
+            aria-checked="{{ li.enabled|yesno:'true,false' }}" data-li-toggle="{{ li.enabled|yesno:'0,1' }}"
+            {% if not li.can_toggle %}disabled aria-describedby="li-why"{% endif %}><span></span></button>
+</div>
+<p class="sub">{{ li.sub }}</p>
+{% if li.line %}
+<div class="li-state{% if li.line.tone %} {{ li.line.tone }}{% endif %}">
+    {% if li.line.icon %}<svg class="i"><use href="#li-{{ li.line.icon }}"/></svg>{% endif %}
+    <span>{{ li.line.text }}{% if li.line.small %} <small>{{ li.line.small }}</small>{% endif %}</span>
+</div>
+{% endif %}
+{% if li.on_now %}
+<div class="li-onnow">{% for o in li.on_now %}<span>{{ o.name }}{% if o.pct %} <b>{{ o.pct }}%</b>{% endif %}</span>{% endfor %}</div>
+{% endif %}
+{% for n in li.notes %}
+<div class="li-note {{ n.tone }}"{% if forloop.first and not li.can_toggle %} id="li-why"{% endif %}>
+    <svg class="i"><use href="#li-{% if n.tone == 'ok' %}check{% elif n.tone == 'bad' %}x{% elif n.tone == 'wn' %}warn{% else %}info{% endif %}"/></svg>
+    <span>{{ n.text }}{% if n.link %} <a {% if n.top %}target="_top" {% endif %}href="{{ n.href }}">{{ n.link }}</a>{% if n.top and n.link == "Settings › Location" %}.{% endif %}{% endif %}</span>
+</div>
+{% endfor %}
+{% if li.rows %}
+<div class="li-lbl">{{ li.tonight }}</div>
+<div class="li-tl">
+    {% for r in li.rows %}
+    <div class="li-row {{ r.cls }}">
+        <span class="dot">{% if r.check %}<svg class="i"><use href="#li-check"/></svg>{% elif r.sun %}<svg class="i"><use href="#li-sun"/></svg>{% endif %}</span>
+        <span class="tm">{{ r.time }}</span>
+        <span class="nm"><b>{{ r.name }}</b><small>{{ r.small }}</small></span>
+        <span class="tg {{ r.tone }}">{{ r.tag }}</span>
+        {% for f in r.flags %}
+        <span class="flag {{ f.tone }}"><svg class="i"><use href="#li-{% if f.tone == 'wn' %}warn{% else %}info{% endif %}"/></svg><span>{{ f.text }}{% if f.link %} <a {% if f.top %}target="_top" {% endif %}href="{{ f.href }}">{{ f.link }}</a>{% endif %}</span></span>
+        {% endfor %}
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
+{% if li.foot or li.edit or li.setup %}
+<div class="li-foot">
+    <span>{{ li.foot }}</span>
+    {% if li.setup %}<a class="lk" href="{% url 'vacation_mode_lights' %}">Set up lights ›</a>
+    {% elif li.edit %}<a class="lk" href="{% url 'vacation_mode_lights' %}">Edit presence lighting ›</a>{% endif %}
+</div>
+{% endif %}

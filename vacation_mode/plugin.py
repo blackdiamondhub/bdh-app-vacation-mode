@@ -1,4 +1,4 @@
-from bdh_sdk import ADMIN_ONLY, PluginSpec, Setting, Tile
+from bdh_sdk import ADMIN_ONLY, PluginSpec, Setting, SettingsPage, Tile
 from bdh_sdk.plugins import BOOL, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET
 
 # Every Home Assistant write the fixed mode steps make (steps.py, both seasons).
@@ -84,6 +84,11 @@ spec = PluginSpec(
                      "bdl_modes. Empty uses the built-in Home Assistant steps instead."),
         Setting("modes_api_key", "bdl_modes API key", type=SECRET),
         Setting("preheat", "Pre-heat before arrival", type=BOOL, default=False),
+    ),
+    settings_pages=(
+        SettingsPage("Presence lighting", "vacation_mode_lights",
+                     subtitle="Lights that make the lodge look like someone\u2019s there while it\u2019s away",
+                     icon="fas fa-lightbulb"),
     ),
     api_version=2,
     # Writes: exactly the service/entity pairs the fixed mode steps (steps.py,

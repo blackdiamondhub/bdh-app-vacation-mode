@@ -73,10 +73,10 @@ def ensure_plan(now, tz, cfg):
         return night
     problems = plan.validate(cfg.slots)
     if problems:
-        log.warning("lived-in lights: the saved plan has %d problem(s); no plan tonight", len(problems))
+        log.warning("presence lighting: the saved plan has %d problem(s); no plan tonight", len(problems))
         return None
     night = make_plan(evening, tz, cfg.slots)
-    log.info("lived-in lights: planned %s (%d actions)", evening, night.actions.count())
+    log.info("presence lighting: planned %s (%d actions)", evening, night.actions.count())
     return night
 
 
@@ -135,7 +135,7 @@ def _run_night(night, now, cfg):
         if night.ha_down_since is None:
             night.ha_down_since = now
             night.save(update_fields=["ha_down_since"])
-            log.warning("lived-in lights: Home Assistant isn't answering: %s", exc)
+            log.warning("presence lighting: Home Assistant isn't answering: %s", exc)
         return "ha_down"
     # With the built-in steps nothing keeps the select right, so nothing new
     # turns on; anything it still owns (the backend changed tonight) still goes off.
@@ -199,7 +199,7 @@ def _finish_if_done(night, now):
 
 def _transition(night, occ, now):
     old = night.occupancy
-    log.info("lived-in lights: occupancy %s -> %s", old or "(first reading)", occ)
+    log.info("presence lighting: occupancy %s -> %s", old or "(first reading)", occ)
     night.occupancy, night.occupancy_since = occ, now
     night.save(update_fields=["occupancy", "occupancy_since"])
     owned_offs = night.actions.filter(kind=A.OFF, state__in=A.PENDING, pair__state=A.OWNED)

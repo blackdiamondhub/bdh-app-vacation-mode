@@ -54,7 +54,7 @@ def run_once():
         engine.tick()
         return True
     except Exception:  # noqa: BLE001 - log and go on; the next tick reads again
-        log.exception("lived-in lights: tick failed")
+        log.exception("presence lighting: tick failed")
         return False
     finally:
         close_old_connections()
@@ -69,10 +69,10 @@ def _recover():
     try:
         n = engine.recover()
         if n:
-            log.warning("lived-in lights: %d write(s) were in flight at the last restart", n)
+            log.warning("presence lighting: %d write(s) were in flight at the last restart", n)
         return True
     except Exception:  # noqa: BLE001 - e.g. the table isn't there yet: try again
-        log.exception("lived-in lights: recovery failed")
+        log.exception("presence lighting: recovery failed")
         return False
     finally:
         close_old_connections()

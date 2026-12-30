@@ -12,14 +12,15 @@ Page: `/vacation_mode/`.
 Since 2.0.0 the app runs in its own container and talks to Home Assistant through the hub
 broker (`bdh_sdk.ha`), not with the hub's HA token.
 
-- Permissions are exactly what the built-in steps in `steps.py` use. The steps are fixed in
-  code, not user-configurable, so each service is granted by name:
-  `ha.call:switch.turn_on|turn_off`, `ha.call:input_boolean.turn_on|turn_off`,
-  `ha.call:number.set_value`, `ha.call:climate.set_temperature|set_preset_mode|set_hvac_mode`.
+- Writes are exact grants: each `ha.call:<service>@<entity>` pair the fixed mode steps in
+  `steps.py` make, for both seasons (`FIXED_CALLS` in `plugin.py`; `tests.ManifestTests`
+  checks they match). Presence lighting adds `ha.call:light.turn_on@pick:light.*` and
+  `ha.call:light.turn_off@pick:light.*`: the admin picks the lights on the hub's Manage page.
   Reads: `input_boolean.home_away_mode_enabled` (the away flag),
-  `sensor.hvac_load_shift_metrics_outdoor_avg_day` (heating/cooling season) and
-  `switch.*`, `number.*`, `climate.*` (checking each target reached its new state). A test
-  checks the grants cover every step for both seasons.
+  `sensor.hvac_load_shift_metrics_outdoor_avg_day` (heating/cooling season),
+  `switch.*`, `number.*`, `climate.*` (checking each target reached its new state), and for
+  presence lighting `light.*`, `input_select.bdl_occupancy` and `sun.sun`. `min_hub=1`
+  (scoped grants need a hub that enforces them).
 - `network: lan`: the bdl_modes AppDaemon endpoint is on the LAN (`192.168.10.217:5050`).
 - `lifecycle: always`, `memory_mb: 96`: a run takes minutes in a background thread and must
   not be stopped as idle part-way through.
@@ -40,6 +41,27 @@ is stored in the database, so no data migration is needed.
 
 CI's `image` job (from bdh-sdk's `app-ci.yml`) locks the dependencies against the hub's app
 runtime, builds the app's image and smoke-tests it the way the supervisor runs it.
+
+## Presence lighting (2.1)
+
+While the lodge is away, a plan of "slots" turns lights on and off each evening so the
+lodge looks like someone's there. Admins turn it on or off on the Vacation Mode page and
+edit the plan on Settings -> Presence lighting. Code name: `lights/` ("lived-in lights").
+
+- Runs only while `input_select.bdl_occupancy` is `away`. It stops at Preheat or Home and
+  turns off the lights it turned on, unless someone changed them since.
+- Needs the bdl_modes AppDaemon service (`modes_url` set). The built-in steps only write
+  the away flag, not `input_select.bdl_occupancy`, so with them nothing turns on.
+- The plan is made once per evening in lodge time (the hub's time zone). Slots that would
+  start while it's still light out (`sun.sun`) are skipped.
+- Limits: at most 12 lights per slot. Light groups can't be picked; pick the lights in them.
+  Lights must be allowed on the Manage page first.
+- Known gap: a Home Assistant restart changes each light's `last_updated`, so the app
+  treats lights it turned on as changed by someone and leaves them on.
+
+Rollout at Sun Peaks: approve the upgrade (new permissions), open Manage and save the
+fixed grants with no lights picked, check both mode paths still work, then pick the
+lights and check the suggested plan's slots.
 
 ## Development
 

@@ -3,7 +3,9 @@
 {% block title %}Vacation Mode{% endblock %}
 
 {% block content %}
+{% load static %}
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+<link rel="stylesheet" href="{% static 'vacation_mode/livedin.css' %}">
 
 <style>
     body {
@@ -165,7 +167,18 @@
     <h1 class="visually-hidden">Vacation Mode</h1>
     <div id="error" class="bm-error" {% if not error %}style="display:none"{% endif %}>{{ error|default:"" }}</div>
     <div id="main"></div>
+    {% if li %}
+    {# Presence lighting: drawn here once, moved into #li-slot after every render, refreshed on its own. #}
+    <div id="li-park" hidden>
+        {% include "vacation_mode/_lights_icons.html" %}
+        <section class="card li-card" id="livedin" aria-label="Presence lighting"
+                 data-url="{% url 'vacation_mode_lights_card' %}" data-toggle="{% url 'vacation_mode_lights_toggle' %}">
+            {% include "vacation_mode/_lights_card.html" %}
+        </section>
+    </div>
+    {% endif %}
 </div>
+<script src="{% static 'vacation_mode/livedin.js' %}"></script>
 
 {{ status|json_script:"bm-status" }}
 {{ previews|json_script:"bm-previews" }}
@@ -173,6 +186,8 @@
     const csrfToken = '{{ csrf_token }}';
     const PREHEAT = {{ preheat_enabled|yesno:"true,false" }};
     const ALLOW_DRY = {{ allow_dry_run|yesno:"true,false" }};
+    // Where the Presence lighting card goes: under the left column's first card.
+    const LI_SLOT = '<div id="li-slot"></div>';
     let status = JSON.parse(document.getElementById('bm-status').textContent);
     const previews = JSON.parse(document.getElementById('bm-previews').textContent);
     const skipped = { vacation: new Set(), home: new Set() };
@@ -423,8 +438,8 @@
             h += hero('139,140,246', '179,180,255', 'fa-plane-departure', 'Switching to vacation mode', `${done} of ${steps.length} steps done`);
         }
         const bar = op.kind === 'home' ? ' grn' : op.kind === 'vacation' ? ' ind' : '';
-        h += `<div class="grid"><div class="card c-amb"><h3><span class="ic"><i class="fas fa-list-check"></i></span>Progress</h3>
-              <div class="prog${bar}"><div style="width:${pct}%"></div></div>${liveTimeline(op)}</div><div class="col">`;
+        h += `<div class="grid"><div class="col"><div class="card c-amb"><h3><span class="ic"><i class="fas fa-list-check"></i></span>Progress</h3>
+              <div class="prog${bar}"><div style="width:${pct}%"></div></div>${liveTimeline(op)}</div>${LI_SLOT}</div><div class="col">`;
         if (op.kind === 'preheat') {
             h += '<div class="card c-amb"><h3><span class="ic"><i class="fas fa-sliders"></i></span>Change plans</h3>';
             if (editingArrival) {
@@ -450,11 +465,11 @@
         const n = stepCount('vacation');
         let h = hero('76,195,138', '123,224,174', 'fa-house', 'Lodge is open', 'Set for people' + since(['home', 'preheat']));
         h += problemsCard();
-        h += `<div class="grid"><div class="card c-ind"><h3><span class="ic"><i class="fas fa-plane-departure"></i></span>Leaving?</h3>
+        h += `<div class="grid"><div class="col"><div class="card c-ind"><h3><span class="ic"><i class="fas fa-plane-departure"></i></span>Leaving?</h3>
               <p class="sub">Sets the lodge back for an empty house. Switch off anything you want left as it is.</p>
               <div class="lbl">${plural(n.all, 'step')}</div>${toggles(previews.vacation || [], 'vacation')}
               <div class="foot">${armBtn('vacation', 'b-ind', 'fa-plane-departure', 'Start vacation mode', "()=>startNow('vacation')")}
-              <span class="note">${n.all - n.on ? plural(n.all - n.on, 'step') + ' switched off · ' : ''}Tap twice to confirm</span></div></div>
+              <span class="note">${n.all - n.on ? plural(n.all - n.on, 'step') + ' switched off · ' : ''}Tap twice to confirm</span></div></div>${LI_SLOT}</div>
               <div class="col">${historyCard()}${dryToggle()}</div></div>`;
         return h;
     }
@@ -469,18 +484,20 @@
               ${PREHEAT ? '' : `<div class="lbl">${plural(n.all, 'step')}</div>${toggles(previews.home || [], 'home')}`}
               <div class="foot" style="margin-top:18px"><button type="button" class="btn b-grn" onclick="startNow('home')" ${busy || !n.on ? 'disabled' : ''}><i class="fas fa-house"></i>Open the lodge now</button></div></div>`;
         if (PREHEAT) {
-            h += `<div class="card c-amb"><h3><span class="ic"><i class="fas fa-calendar-check"></i></span>Plan an arrival</h3>
+            h += `<div class="col">${LI_SLOT}<div class="card c-amb"><h3><span class="ic"><i class="fas fa-calendar-check"></i></span>Plan an arrival</h3>
                   <p class="sub">Pick when you'll get here. The lodge warms up in stages so it's ready when you walk in.</p>
-                  ${pickerHtml()}<div class="tl" id="plan-tl">${planTimeline()}</div><div class="foot" id="plan-foot">${planFoot()}</div></div>
+                  ${pickerHtml()}<div class="tl" id="plan-tl">${planTimeline()}</div><div class="foot" id="plan-foot">${planFoot()}</div></div></div>
                   <div class="col">${here}${historyCard()}${dryToggle()}</div>`;
         } else {
-            h += `${here}<div class="col">${historyCard()}${dryToggle()}</div>`;
+            h += `<div class="col">${LI_SLOT}${here}</div><div class="col">${historyCard()}${dryToggle()}</div>`;
         }
         return h + '</div>';
     }
 
     function render() {
         const m = document.getElementById('main');
+        const li = document.getElementById('livedin');
+        if (li) document.getElementById('li-park').appendChild(li);
         if (!status) { m.innerHTML = ''; return; }
         if (!pick) pick = defaultPick();
         const op = activeOp();
@@ -488,6 +505,8 @@
         if (op) m.innerHTML = renderActive(op);
         else if (status.occupancy === 'home') m.innerHTML = renderHome();
         else m.innerHTML = renderAway();
+        const slot = document.getElementById('li-slot');
+        if (li && slot) slot.appendChild(li);
         schedulePoll();
     }
 
@@ -585,6 +604,10 @@
     }
 
     render();
+    if (window.LiCard) {
+        LiCard.init(document.getElementById('livedin'));
+        setInterval(LiCard.refresh, 30000);
+    }
 </script>
 
 {% endblock %}

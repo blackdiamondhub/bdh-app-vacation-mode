@@ -1,5 +1,5 @@
-"""What the evening lights are doing, as plain data for the status card (the
-UI comes later) and for tests. Never claims a light is off unless an off was
+"""What presence lighting is doing, as plain data for the status card
+(``ui.card``) and for tests. Never claims a light is off unless an off was
 confirmed."""
 from ..models import LightsConfig, NightPlan, PlanAction
 from . import clock, engine, plan
@@ -38,7 +38,8 @@ def summary(now=None):
     cfg = LightsConfig.get()
     out = {"enabled": cfg.enabled, "evening": None, "zone": None, "slots": [], "on_now": [],
            "may_be_on": [], "relinquished": {}, "ha_down_since": None, "occupancy": None,
-           "problems": len(plan.validate(cfg.slots))}
+           "occupancy_since": None, "lights_used": 0, "last_off_at": None, "owned_count": 0,
+           "wrote": False, "problems": len(plan.validate(cfg.slots))}
     try:
         tz = clock.zone()
     except clock.TzError as exc:
@@ -55,11 +56,15 @@ def summary(now=None):
         by_slot.setdefault(a.slot, []).append(a)
     for sid, acts in sorted(by_slot.items(), key=lambda kv: min(a.due for a in kv[1])):
         ons = [a for a in acts if a.kind == A.ON]
-        offs = [a for a in acts if a.kind == A.OFF]
+        offs = {a.entity_id: a for a in acts if a.kind == A.OFF}
+        done_offs = [a.done_at for a in offs.values() if a.state == A.DONE and a.done_at]
         out["slots"].append({
             "slot": sid, "name": acts[0].slot_name, "tag": _slot_tag(acts),
-            "start": min(a.due for a in ons), "end": max(a.due for a in offs),
-            "lights": [{"entity_id": a.entity_id, "pct": a.pct, "state": a.state, "reason": a.reason}
+            "start": min(a.due for a in ons), "end": max(a.due for a in offs.values()),
+            "off_at": max(done_offs) if done_offs else None,
+            "lights": [{"entity_id": a.entity_id, "pct": a.pct, "state": a.state, "reason": a.reason,
+                        "off_state": getattr(offs.get(a.entity_id), "state", None),
+                        "off_reason": getattr(offs.get(a.entity_id), "reason", "")}
                        for a in ons],
         })
     for a in actions:
@@ -69,8 +74,15 @@ def summary(now=None):
             out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": "start_unconfirmed"})
         if a.kind == A.OFF and a.state in (A.UNCONFIRMED, A.BLOCKED):
             out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": a.state})
+    offs_done = [a.done_at for a in actions if a.kind == A.OFF and a.state == A.DONE and a.done_at]
     out.update(evening=night.evening.isoformat(), relinquished=dict(night.relinquished),
-               ha_down_since=night.ha_down_since, occupancy=night.occupancy or None)
+               ha_down_since=night.ha_down_since, occupancy=night.occupancy or None,
+               occupancy_since=night.occupancy_since,
+               lights_used=len({a.entity_id for a in actions if a.kind == A.OFF and a.state == A.DONE}),
+               last_off_at=max(offs_done) if offs_done else None,
+               owned_count=len({a.entity_id for a in actions if a.kind == A.ON and a.state == A.OWNED}),
+               wrote=any(a.kind == A.ON and a.state in (A.OWNED, A.DONE, A.RELEASED, A.RELINQUISHED,
+                                                         A.UNCONFIRMED) for a in actions))
     if night.ha_down_since:
         out["state"] = "ha_down"
     elif night.finished or not any(a.state in A.PENDING + (A.ATTEMPTING,) for a in actions):

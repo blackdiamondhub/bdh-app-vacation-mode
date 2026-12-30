@@ -173,9 +173,10 @@ class FakeHA:
                 and (service is None or w[0] == service) and (entity_id is None or w[1] == entity_id)]
 
 
-class LightsCase(TestCase):
+class LightsSetup:
     """The app's own manifest on a FakeBroker (scoped grants enforced, legacy
-    refused), a fake HA with the default lights off, lodge time patched in."""
+    refused), a fake HA with the default lights off, lodge time patched in.
+    Mixed into a TestCase or a live-server case."""
 
     picks = tuple(DEFAULT_LIGHTS)
     zone = LODGE
@@ -209,6 +210,11 @@ class LightsCase(TestCase):
         return m
 
     # --- helpers ---------------------------------------------------------------
+    def allow(self, *entity_ids):
+        """Act as the admin replacing the picked lights (none: no lights allowed).
+        ``FakeBroker.pick`` only adds to the picks."""
+        self.broker.ha_picks[(self.broker._default_instance(), PICK)] = set(entity_ids)
+
     def enable(self, slots=None):
         from vacation_mode.models import LightsConfig
         cfg = LightsConfig.get()
@@ -235,6 +241,10 @@ class LightsCase(TestCase):
 
     def action(self, slot, kind, entity_id):
         return self.actions(slot=slot, kind=kind, entity_id=entity_id).get()
+
+
+class LightsCase(LightsSetup, TestCase):
+    pass
 
 
 def one_slot(entity_id=DIMMER, pct=50, window=("19:00", "19:00"), dur=(30, 30), sid="s1", name="Test"):

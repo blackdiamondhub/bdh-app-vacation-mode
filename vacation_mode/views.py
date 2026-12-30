@@ -1,4 +1,5 @@
 from functools import wraps
+import logging
 
 from bdh_sdk import is_admin
 from django.core.exceptions import PermissionDenied
@@ -16,6 +17,8 @@ from .executor import (
 )
 from .steps import build_vacation_steps, build_home_steps, SEASON_COOLING
 from . import bdl_client, config
+
+log = logging.getLogger(__name__)
 
 
 def admin_required(view):
@@ -144,7 +147,18 @@ def bdl_modes_view(request):
         "error": error,
         "preheat_enabled": config.preheat_enabled(),
         "allow_dry_run": is_admin(request),
+        "li": _lights_card(),
     })
+
+
+def _lights_card():
+    """The Presence lighting card, or None if it can't be drawn (the page still works)."""
+    from .lights import ui
+    try:
+        return ui.card()
+    except Exception:  # noqa: BLE001 - never break the mode page for the lights card
+        log.exception("presence lighting card failed")
+        return None
 
 
 @admin_required

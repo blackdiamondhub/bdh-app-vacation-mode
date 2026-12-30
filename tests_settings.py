@@ -24,6 +24,8 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
 ]
 STATIC_URL = "/static/"
+# The runtime's shared static (base.css, hold.js, embed.js) for the browser tests.
+STATICFILES_DIRS = [Path(bdh_sdk.__file__).parent / "runtime" / "static"]
 TEMPLATES = [{
     "BACKEND": "django.template.backends.django.DjangoTemplates",
     "APP_DIRS": True,

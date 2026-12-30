@@ -94,7 +94,7 @@ def approved():
         on = ha.allowed_targets("light", "turn_on")
         off = ha.allowed_targets("light", "turn_off")
     except (BrokerError, ha.HAError, OSError) as exc:
-        log.warning("lived-in lights: can't read the allowed lights: %s", exc)
+        log.warning("presence lighting: can't read the allowed lights: %s", exc)
         return None
     if on is None or off is None:
         return None
@@ -108,7 +108,7 @@ def call(service, entity_id, data=None):
     try:
         ok, err = ha.call_service("light", service, entity_id, data or None, path=PATH)
     except PermissionDenied as exc:
-        log.warning("lived-in lights: %s %s refused: %s", service, entity_id, exc)
+        log.warning("presence lighting: %s %s refused: %s", service, entity_id, exc)
         return "denied", str(exc)
     except (BrokerError, ha.HAError, OSError) as exc:
         return "unknown", str(exc)
