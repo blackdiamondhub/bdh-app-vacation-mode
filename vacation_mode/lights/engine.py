@@ -8,9 +8,11 @@ restart picks up where it left off without replaying a start:
   one left over from a restart into ``unconfirmed`` (the light may be on), and
   it's never sent again or claimed.
 * The routine owns a light only once it read back what it asked for, and keeps
-  what it read (the fingerprint). Before turning a light off it reads it again;
-  any difference means it changed outside the routine, and it's left alone for
-  the rest of the evening.
+  what it set as read back (the fingerprint: on, and the brightness if it set
+  one). Before turning a light off it reads it again. Only values count
+  (:func:`house.changed`): off when it should be on, or a different brightness,
+  means someone changed it, and it's left alone for the rest of the evening.
+  Timestamps never count, so an HA restart doesn't take a light from it.
 * Starts happen only while the lodge is away (``input_select.bdl_occupancy``,
   with the away flag agreeing), after dark, before 01:00 and within a few
   minutes of their time: a missed start is never made up later.
@@ -31,7 +33,7 @@ log = logging.getLogger(__name__)
 
 START_GRACE = timedelta(minutes=5)
 RETRY_AFTER = timedelta(seconds=60)
-DEAD = ("unavailable", "unknown")
+DEAD = house.DEAD
 
 A = PlanAction
 
@@ -267,7 +269,7 @@ def _start(night, a, now, cfg, occ, states, allowed):
     back = house.read_back(a.entity_id, lambda s: house.matches_on(s, a.pct, dim))
     if back is None or not house.matches_on(back, a.pct, dim):
         return no(A.UNCONFIRMED, "not_confirmed")
-    a.fingerprint = house.fingerprint(back)
+    a.fingerprint = house.fingerprint(back, set_brightness=bool(data))
     a.state, a.reason, a.done_at = A.OWNED, "", now
     a.save(update_fields=["fingerprint", "state", "reason", "done_at"])
     return None
@@ -297,10 +299,11 @@ def _stop(night, a, now, occ, states):
     if st is None or st.get("state") in DEAD:
         # Can't see it: keep ownership and look again shortly (until 02:00).
         return _retry(a, now, "unreadable")
-    if st.get("state") == "off":
+    if st.get("state") == "off" and a.tries:
+        # Its own off went out before (a restart or a slow reply): confirmed.
         _end(on, A.DONE, "")
         return _end(a, A.DONE, "already_off", now)
-    if house.fingerprint(st) != on.fingerprint:
+    if house.changed(on.fingerprint, st):
         return _relinquish(night, on, a, now)
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
     a.save(update_fields=["state", "attempted_at", "tries"])

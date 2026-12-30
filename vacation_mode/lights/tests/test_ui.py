@@ -69,6 +69,16 @@ class CardTests(UiCase):
         self.assertIn("Can’t turn on yet: no lights are set up", texts(c))
         self.assertEqual(ui.can_enable(), (False, "No lights are set up yet."))
 
+    def test_unreadable_lights_block_turning_on_with_a_reason(self):
+        self.grants_unreadable()
+        c = ui.card(now=at(15))
+        self.assertFalse(c["can_toggle"])
+        self.assertEqual(texts(c), "Can’t read the lights this app may use - try again.")
+        self.assertEqual(ui.can_enable(), (False, "Can’t read the lights this app may use - try again."))
+        # On: the switch stays usable, so it can always be turned off.
+        self.enable(one_slot())
+        self.assertTrue(ui.card(now=at(15))["can_toggle"])
+
     def test_builtin_steps_cant_turn_on(self):
         self.modes_url = ""
         c = ui.card(now=at(15))

@@ -64,6 +64,18 @@ class ToggleTests(ViewCase):
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["error"], "Can’t turn on: No lights are set up yet.")
 
+    def test_refused_when_the_lights_cant_be_read_but_turning_off_works(self):
+        self.grants_unreadable()
+        r = self.client.post(BASE + "toggle/", {"enabled": "1"})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["error"],
+                         "Can’t turn on: Can’t read the lights this app may use - try again.")
+        self.assertFalse(LightsConfig.get().enabled)
+        self.enable(one_slot())
+        r = self.client.post(BASE + "toggle/", {"enabled": "0"})
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(LightsConfig.get().enabled)
+
     def test_get_not_allowed(self):
         self.assertEqual(self.client.get(BASE + "toggle/").status_code, 405)
 

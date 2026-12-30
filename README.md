@@ -49,15 +49,18 @@ lodge looks like someone's there. Admins turn it on or off on the Vacation Mode 
 edit the plan on Settings -> Presence lighting. Code name: `lights/` ("lived-in lights").
 
 - Runs only while `input_select.bdl_occupancy` is `away`. It stops at Preheat or Home and
-  turns off the lights it turned on, unless someone changed them since.
+  turns off the lights it turned on, unless someone changed them since. "Changed" means a
+  value it set is different: the light is off, or its brightness moved by more than a few
+  steps. Timestamps never count, so a Home Assistant restart doesn't take a light from it.
 - Needs the bdl_modes AppDaemon service (`modes_url` set). The built-in steps only write
   the away flag, not `input_select.bdl_occupancy`, so with them nothing turns on.
 - The plan is made once per evening in lodge time (the hub's time zone). Slots that would
   start while it's still light out (`sun.sun`) are skipped.
 - Limits: at most 12 lights per slot. Light groups can't be picked; pick the lights in them.
   Lights must be allowed on the Manage page first.
-- Known gap: a Home Assistant restart changes each light's `last_updated`, so the app
-  treats lights it turned on as changed by someone and leaves them on.
+- It can't be turned on while the hub can't say which lights the app may use; turning it
+  off always works. With no time zone set (or a zone the runtime doesn't know) it plans
+  nothing; the app ships `tzdata` so slim images know every zone.
 
 Rollout at Sun Peaks: approve the upgrade (new permissions), open Manage and save the
 fixed grants with no lights picked, check both mode paths still work, then pick the

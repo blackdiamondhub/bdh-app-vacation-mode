@@ -587,6 +587,11 @@ def card(now=None):
         out["notes"].append(_note("neu", "Can’t turn on: it needs the lodge’s mode service (AppDaemon), "
                                          "which keeps the lodge’s away state right. The built-in steps don’t."))
         return out
+    if not cfg.enabled and approved is None:
+        # Turning off always works; turning on waits until the hub says which lights it may use.
+        out.update(can_toggle=False, edit=True)
+        out["notes"].append(_note("neu", UNREADABLE))
+        return out
     if not cfg.enabled and approved is not None and not approved:
         out.update(can_toggle=False, edit=False, setup=True)
         out["notes"].append(_note("neu", "Can’t turn on yet: no lights are set up. Choose the lights it may "
@@ -735,11 +740,17 @@ def has_lights():
     return None if a is None else bool(a)
 
 
+UNREADABLE = "Can’t read the lights this app may use - try again."
+
+
 def can_enable():
-    """(ok, why) for turning the routine on."""
+    """(ok, why) for turning the routine on. Turning it off is never refused."""
     if engine.builtin_backend():
         return False, "It needs the lodge’s mode service (AppDaemon)."
-    if has_lights() is False:
+    lights = has_lights()
+    if lights is None:
+        return False, UNREADABLE
+    if lights is False:
         return False, "No lights are set up yet."
     return True, ""
 

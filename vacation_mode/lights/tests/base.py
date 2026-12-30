@@ -126,6 +126,21 @@ class FakeHA:
         s["last_updated"] = s["last_reported"] = stamp()
         s["context"] = {"id": uuid.uuid4().hex, "parent_id": None, "user_id": user_id}
 
+    def restart(self):
+        """Home Assistant restarts: every entity is unavailable for a moment, then
+        comes back with the same values but new timestamps and contexts."""
+        before = copy.deepcopy(self.states)
+        for s in self.states.values():
+            s["state"] = "unavailable"
+            s["last_changed"] = s["last_updated"] = s["last_reported"] = stamp()
+        return before
+
+    def back_up(self, before):
+        for eid, s in before.items():
+            s["last_changed"] = s["last_updated"] = s["last_reported"] = stamp()
+            s["context"] = {"id": uuid.uuid4().hex, "parent_id": None, "user_id": None}
+            self.states[eid] = s
+
     def is_on(self, entity_id):
         return self.states[entity_id]["state"] == "on"
 
@@ -214,6 +229,12 @@ class LightsSetup:
         """Act as the admin replacing the picked lights (none: no lights allowed).
         ``FakeBroker.pick`` only adds to the picks."""
         self.broker.ha_picks[(self.broker._default_instance(), PICK)] = set(entity_ids)
+
+    def grants_unreadable(self):
+        """The hub can't say which lights the app may use (its grants read fails)."""
+        def fail(p):
+            raise FakeBroker.Error("internal", "can't read the grants", 500)
+        self.broker.on("ha.targets", fail)
 
     def enable(self, slots=None):
         from vacation_mode.models import LightsConfig

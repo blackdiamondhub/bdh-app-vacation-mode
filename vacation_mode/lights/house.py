@@ -18,10 +18,11 @@ PATH = "scheduled:lived_in_lights"
 CONFIRM_READS = 3
 CONFIRM_GAP_S = 1.0
 BRIGHTNESS_SLACK = 3
-# What a light's state is compared on: the routine owns a light only while
-# all of these are what it read back after turning it on.
-FINGERPRINT_ATTRS = ("brightness", "color_mode", "hs_color", "rgb_color", "xy_color",
-                     "color_temp_kelvin", "effect")
+# How far a light's brightness (0-255) may drift from what was read back after
+# turning it on before it counts as changed by someone. Devices round levels
+# (a 0-99 Z-Wave dimmer is ~2.6 steps), so a re-report of the same level isn't a change.
+CHANGE_SLACK = 5
+DEAD = ("unavailable", "unknown")
 
 sleep = time.sleep  # tests replace it
 
@@ -77,14 +78,31 @@ def brightness_for(pct):
     return round(pct * 255 / 100)
 
 
-def fingerprint(state):
-    attrs = state.get("attributes") or {}
-    fp = {"state": state.get("state"), "last_updated": state.get("last_updated"),
-          "context": (state.get("context") or {}).get("id")}
-    for key in FINGERPRINT_ATTRS:
-        value = attrs.get(key)
-        fp[key] = list(value) if isinstance(value, tuple) else value
+def fingerprint(state, set_brightness):
+    """What the routine set, as read back after turning the light on: its state,
+    and its brightness when the routine set one. Only values: timestamps and
+    contexts change when nothing did (an HA restart re-reports every light)."""
+    fp = {"state": state.get("state")}
+    if set_brightness:
+        fp["brightness"] = (state.get("attributes") or {}).get("brightness")
     return fp
+
+
+def changed(fp, state):
+    """True when ``state`` shows a value the routine didn't set: off (or any state
+    but on) when it should be on, or brightness more than :data:`CHANGE_SLACK`
+    from what it read back. Unavailable/unknown, or a missing reading, is never
+    evidence; neither are timestamps, contexts or attributes it didn't set."""
+    s = (state or {}).get("state")
+    if s is None or s in DEAD:
+        return False
+    if s != "on":
+        return True
+    want = (fp or {}).get("brightness")
+    have = (state.get("attributes") or {}).get("brightness")
+    if isinstance(want, (int, float)) and isinstance(have, (int, float)):
+        return abs(have - want) > CHANGE_SLACK
+    return False
 
 
 def approved():

@@ -1,7 +1,7 @@
 """The evening lights engine against the app's real manifest on a FakeBroker and
 a fake Home Assistant shaped like Sun Peaks'."""
 from datetime import timedelta
-from unittest import mock
+from unittest import TestCase, mock
 
 from bdh_sdk import ha
 from bdh_sdk.rpc import PermissionDenied
@@ -244,30 +244,77 @@ class OwnershipTests(LightsCase):
         self.ha.touch(DIMMER, user_id=None, brightness=200)
         self.assert_left_on()
 
-    def test_brightness_only_change(self):
-        self.owned()
-        self.ha.touch(DIMMER, user_id="c" * 32, brightness=129)
-        self.assert_left_on()
+    def assert_turned_off_on_time(self, entity_id=DIMMER):
+        self.tick(at(19, 30))
+        self.assertEqual(self.ha.light_writes("turn_off", entity_id), [("turn_off", entity_id, {})])
+        self.assertFalse(self.ha.is_on(entity_id))
+        self.assertEqual(self.action("s1", A.OFF, entity_id).state, A.DONE)
+        self.assertNotIn(entity_id, NightPlan.objects.get().relinquished)
 
-    def test_off_and_on_again_to_the_same_value(self):
+    def test_manual_dim(self):
         self.owned()
-        b = self.ha.states[DIMMER]["attributes"]["brightness"]
-        self.ha.touch(DIMMER, state="off", brightness=None)
-        self.ha.touch(DIMMER, state="on", brightness=b)
+        self.ha.touch(DIMMER, user_id="c" * 32, brightness=90)
         self.assert_left_on()
 
     def test_another_hub_credential_writer(self):
         # Something else using the hub's own HA credential (same user id) still counts.
         self.owned()
-        self.ha.touch(DIMMER, user_id=HUB_USER, brightness=128)
+        self.ha.touch(DIMMER, user_id=HUB_USER, brightness=60)
         self.assert_left_on()
 
-    def test_turned_off_by_someone_needs_no_write(self):
+    def test_turned_off_by_someone_is_released_with_no_write(self):
         self.owned()
         self.ha.touch(DIMMER, state="off", brightness=None)
         self.tick(at(19, 30))
         self.assertEqual(self.ha.light_writes("turn_off"), [])
-        self.assertEqual(self.action("s1", A.OFF, DIMMER).reason, "already_off")
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RELINQUISHED)
+        self.assertIn(DIMMER, NightPlan.objects.get().relinquished)
+
+    # Timestamps are never evidence: only values the routine set count.
+    def test_ha_restart_with_the_same_values_keeps_it(self):
+        self.owned()
+        before = self.ha.restart()
+        self.tick(at(19, 10))  # sees every light unavailable
+        self.ha.back_up(before)
+        self.assert_turned_off_on_time()
+
+    def test_ha_restart_keeps_an_on_off_light(self):
+        self.ha.light(ONOFF)
+        self.allow(*self.picks, ONOFF)
+        self.enable(one_slot(ONOFF))
+        self.tick(at(19, 0))
+        self.ha.back_up(self.ha.restart())
+        self.assert_turned_off_on_time(ONOFF)
+
+    def test_unavailable_at_off_time_is_retried_not_released(self):
+        self.owned()
+        before = self.ha.restart()
+        self.tick(at(19, 30))
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertEqual((off.state, off.reason), (A.RETRY, "unreadable"))
+        self.ha.back_up(before)
+        self.tick(at(19, 32))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+        self.assertFalse(self.ha.is_on(DIMMER))
+
+    def test_rereport_within_tolerance_keeps_it(self):
+        # A device rounding its level (128 -> 130) isn't someone dimming it.
+        self.owned()
+        self.ha.touch(DIMMER, brightness=130)
+        self.assert_turned_off_on_time()
+
+    def test_off_and_on_again_to_the_same_value_keeps_it(self):
+        self.owned()
+        b = self.ha.states[DIMMER]["attributes"]["brightness"]
+        self.ha.touch(DIMMER, state="off", brightness=None)
+        self.ha.touch(DIMMER, state="on", brightness=b)
+        self.assert_turned_off_on_time()
+
+    def test_attributes_it_did_not_set_dont_count(self):
+        self.owned()
+        self.ha.touch(DIMMER, color_mode="xy", xy_color=[0.5, 0.4])
+        self.assert_turned_off_on_time()
 
     def test_changed_light_is_left_alone_for_the_rest_of_the_evening(self):
         self.owned(two_slots(gap=(5, 5)))
@@ -528,6 +575,9 @@ class ChainTests(LightsCase):
         self.assertEqual((b.state, b.due), (A.OWNED, at(19, 31)))
 
 
+REAL_ZONE = clock.zone  # before LightsSetup patches it
+
+
 class TimeZoneTests(LightsCase):
     def test_tz_error_makes_no_plan(self):
         self.zone = clock.TzError("not_set")
@@ -535,6 +585,36 @@ class TimeZoneTests(LightsCase):
         out = self.tick(at(18, 0))
         self.assertEqual(out["tz"], "not_set")
         self.assertFalse(NightPlan.objects.exists())
+
+    def real_zone(self, name, zoneinfo=None):
+        """Run the real clock.zone() against a hub Location of ``name``."""
+        from types import SimpleNamespace
+        clock._cache.update(zone=None, at=0.0)
+        self.addCleanup(clock._cache.update, zone=None, at=0.0)
+        self._patch("vacation_mode.lights.clock.zone", REAL_ZONE)
+        self._patch("bdh_sdk.location.location", lambda: SimpleNamespace(timezone=name))
+        if zoneinfo:
+            self._patch("vacation_mode.lights.clock.ZoneInfo", zoneinfo)
+
+    def test_the_lodge_zone_loads_in_this_runtime(self):
+        # Fails where the image has neither /usr/share/zoneinfo nor the tzdata package.
+        from zoneinfo import ZoneInfo
+        self.assertEqual(clock.zone_from_name("America/Vancouver"), ZoneInfo("America/Vancouver"))
+        import tzdata  # noqa: F401  (a declared dependency, so slim images have zones too)
+
+    def test_zone_missing_from_the_runtime_makes_no_plan_and_no_writes(self):
+        from zoneinfo import ZoneInfoNotFoundError
+
+        def missing(name):
+            raise ZoneInfoNotFoundError(f"No time zone found with key {name}")
+        self.real_zone("America/Vancouver", zoneinfo=missing)
+        self.enable(one_slot())
+        out = self.tick(at(19, 0))
+        self.assertEqual(out["tz"], "unknown")
+        self.assertFalse(NightPlan.objects.exists())
+        self.assertEqual(self.ha.light_writes(), [])
+        from .. import ui
+        self.assertEqual(ui.card(now=at(19, 0))["line"]["text"], "Can’t plan tonight")
 
     def test_tz_error_mid_evening_keeps_tonight_running(self):
         self.enable(one_slot())
@@ -549,3 +629,27 @@ class TimeZoneTests(LightsCase):
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual(on.due, at(19, 0))
         self.assertEqual(on.due.astimezone(clock.UTC).hour, 2)
+
+
+class ChangedTests(TestCase):
+    """``house.changed``: values only."""
+    FP = {"state": "on", "brightness": 128}
+
+    def st(self, state="on", **attrs):
+        return {"state": state, "attributes": attrs, "last_updated": "x", "context": {"id": "y"}}
+
+    def test_never_evidence(self):
+        for s in (None, self.st("unavailable"), self.st("unknown"), self.st(brightness=None),
+                  self.st(brightness=128 + house.CHANGE_SLACK), self.st(brightness=128 - house.CHANGE_SLACK)):
+            self.assertFalse(house.changed(self.FP, s), s)
+
+    def test_evidence(self):
+        for s in (self.st("off"), self.st(brightness=128 + house.CHANGE_SLACK + 1), self.st(brightness=20)):
+            self.assertTrue(house.changed(self.FP, s), s)
+
+    def test_on_off_light_and_old_fingerprints(self):
+        self.assertFalse(house.changed({"state": "on"}, self.st(brightness=3)))
+        # A fingerprint saved by an earlier build (timestamps, context) is read for its values only.
+        old = {"state": "on", "brightness": 128, "last_updated": "a", "context": "b", "color_mode": "hs"}
+        self.assertFalse(house.changed(old, self.st(brightness=128, color_mode="xy")))
+

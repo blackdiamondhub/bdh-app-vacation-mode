@@ -12,6 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "bdh-sdk>=0.68,<1",
     "requests",
+    "tzdata",  # zoneinfo data for slim images without /usr/share/zoneinfo
 ]
 
 [project.urls]
