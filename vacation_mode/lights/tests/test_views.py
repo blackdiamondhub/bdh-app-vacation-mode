@@ -1,6 +1,7 @@
 """Presence lighting pages over HTTP: admin only, the switch's refusals, slot
 saves that keep the edit on a problem, the live check, removal and the card on
 the Vacation Mode page."""
+from datetime import timedelta
 from unittest import mock
 
 from django.contrib.auth.models import User
@@ -8,8 +9,10 @@ from django.test import Client
 
 from vacation_mode.models import LightsConfig
 
+from vacation_mode.models import PlanAction as A
+
 from .. import ui
-from .base import DIMMER, ONOFF, LightsCase, one_slot
+from .base import DIMMER, ONOFF, WINTER, LightsCase, local, one_slot
 
 BASE = "/vacation_mode/lights/"
 
@@ -78,6 +81,29 @@ class ToggleTests(ViewCase):
 
     def test_get_not_allowed(self):
         self.assertEqual(self.client.get(BASE + "toggle/").status_code, 405)
+
+    def switch(self, want, hh, mm, ss=0):
+        with mock.patch("vacation_mode.lights.clock.now", lambda: local(WINTER, hh, mm, ss)):
+            r = self.client.post(BASE + "toggle/", {"enabled": want})
+        self.assertEqual(r.status_code, 200)
+
+    def test_off_just_before_a_start_then_on_just_after_never_runs_it(self):
+        self.enable(one_slot(window=("20:00", "20:00")))
+        self.tick(local(WINTER, 19, 0))
+        self.switch("0", 19, 59, 50)
+        self.switch("1", 20, 0, 10)
+        for ss in (10, 40, 70, 100):
+            self.tick(local(WINTER, 20, 0, 0) + timedelta(seconds=ss))
+        self.assertEqual(self.ha.light_writes(), [])
+        self.assertEqual(self.action("s1", A.ON, DIMMER).state, A.CANCELLED)
+
+    def test_off_then_on_before_a_start_runs_it(self):
+        self.enable(one_slot(window=("20:00", "20:00")))
+        self.tick(local(WINTER, 19, 0))
+        self.switch("0", 19, 50)
+        self.switch("1", 19, 55)
+        self.tick(local(WINTER, 20, 0))
+        self.assertEqual(self.ha.light_writes("turn_on"), [("turn_on", DIMMER, {"brightness_pct": 50})])
 
 
 class CsrfTests(ViewCase):
@@ -223,6 +249,26 @@ class SlotTests(ViewCase):
         self.ha.light(grp, template=DIMMER)["attributes"]["entity_id"] = [DIMMER, ONOFF]
         self.enable([])
         r = self.client.post(BASE + "slots/new/", form(light=[grp, DIMMER], **{f"pct:{grp}": "40"}))
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(LightsConfig.get().slots[0]["lights"], [{"entity_id": DIMMER, "pct": 40}])
+
+    def test_a_registry_group_without_members_cant_be_added(self):
+        """A group light shows no members while they're unavailable: the registry
+        still says it's a group."""
+        grp = "light.downstairs"
+        self.broker.pick("pick:light.*", grp)
+        self.ha.light(grp, template=DIMMER)  # no entity_id attribute
+        self.broker.registry["entities"].append({"entity_id": grp, "platform": "group", "area_id": None,
+                                                 "device_id": None})
+        self.enable([{"id": "din", "name": "Dinner", "window": ["19:00", "19:00"], "dur": [30, 30],
+                      "lights": [{"entity_id": DIMMER, "pct": 40}, {"entity_id": grp, "pct": 40}]}])
+        self.assertNotIn(grp, [li["entity_id"] for li in ui.light_options()["lights"]])
+        r = self.client.post(BASE + "slots/new/", form(light=[grp, DIMMER], **{f"pct:{grp}": "40"}))
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(LightsConfig.get().slots[1]["lights"], [{"entity_id": DIMMER, "pct": 40}])
+        # Even a slot that already has it can't keep it.
+        r = self.client.post(BASE + "slots/din/", form(name="Dinner", win_from="19:00", win_to="19:00",
+                                                       light=[DIMMER, grp], **{f"pct:{grp}": "40"}))
         self.assertEqual(r.status_code, 302)
         self.assertEqual(LightsConfig.get().slots[0]["lights"], [{"entity_id": DIMMER, "pct": 40}])
 

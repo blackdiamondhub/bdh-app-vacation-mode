@@ -132,6 +132,183 @@ class BasicTests(LightsCase):
         self.assertFalse(NightPlan.objects.exists())
 
 
+class StaleOffTests(LightsCase):
+    """The lodge mode and the light are read again after the allowed-lights
+    lookup, right before an off; a slow confirmation holds up nothing."""
+
+    def lookup_then(self, change):
+        real = house.allowed
+
+        def lookup(service):
+            out = real(service)
+            if service == "turn_off":
+                change()
+            return out
+        self._patch("vacation_mode.lights.house.allowed", lookup)
+
+    def test_lodge_opened_during_the_lookup_sends_no_off(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.lookup_then(lambda: self.ha.occupancy("home"))
+        self.tick(at(19, 30))
+        self.assertEqual(self.ha.light_writes("turn_off"), [])
+        self.assertTrue(self.ha.is_on(DIMMER))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RELEASED)
+
+    def test_light_dimmed_during_the_lookup_is_let_go(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.lookup_then(lambda: self.ha.touch(DIMMER, brightness=30))
+        self.tick(at(19, 30))
+        self.assertEqual(self.ha.light_writes("turn_off"), [])
+        self.assertEqual(self.action("s1", A.ON, DIMMER).state, A.RELINQUISHED)
+
+    def test_slow_confirmation_doesnt_hold_up_other_offs(self):
+        slots = one_slot()
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        self.enable(slots)
+        self.tick(at(19, 0))
+        self.assertTrue(self.ha.is_on(DIMMER) and self.ha.is_on(RGB))
+        waits = []
+        self._patch("vacation_mode.lights.house.sleep", waits.append)
+        self.ha.ignore.add(DIMMER)  # Home Assistant takes a while to show it off
+        self.tick(at(19, 30))
+        self.assertEqual(waits, [])
+        self.assertFalse(self.ha.is_on(RGB))
+        self.assertEqual(self.action("s1", A.OFF, RGB).state, A.DONE)
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertEqual((off.state, off.reason), (A.RETRY, "not_confirmed"))
+        self.ha.touch(DIMMER, state="off", brightness=None)  # it shows off now
+        self.tick(at(19, 30, 30))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
+
+    def test_unconfirmed_off_is_sent_again_on_the_next_tick(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.ha.ignore.add(DIMMER)
+        self.tick(at(19, 30))
+        self.tick(at(19, 30, 30))  # looks again: still on, so the next try is a minute after the first
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
+        self.ha.ignore.discard(DIMMER)
+        self.tick(at(19, 31))
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 2)
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+
+    def test_slow_tick_leaves_the_rest_for_the_next(self):
+        slots = one_slot()
+        slots[0]["lights"] += [{"entity_id": RGB, "pct": 30}, {"entity_id": ONOFF, "pct": None}]
+        self.broker.pick(PICK, ONOFF)
+        self.ha.light(ONOFF)
+        self.enable(slots)
+        self.tick(at(18, 0))
+        self.slow(engine.TICK_BUDGET_S * 0.75)
+        self.tick(at(19, 0))
+        self.assertEqual(len(self.ha.light_writes("turn_on")), 2)
+        self.elapsed = 0.0
+        self.tick(at(19, 0, 30))
+        self.assertEqual(len(self.ha.light_writes("turn_on")), 3)
+        self.assertEqual({a.state for a in self.actions(kind=A.ON)}, {A.OWNED})
+
+
+class MissedStartTests(LightsCase):
+    """A start whose time came while a read was failing, hanging or refused
+    expires; it never runs late."""
+
+    def test_start_due_during_a_hanging_read_is_missed(self):
+        self.enable(one_slot())
+        self.tick(at(18, 0))
+        hung = []
+
+        def hang(ids):
+            if not hung:
+                hung.append(1)
+                self.elapsed += 20  # the read hangs past 19:00, then fails
+                self.ha.down = True
+        self.ha.before_read.append(hang)
+        self.tick(at(18, 59, 50))
+        self.ha.down = False
+        self.ha.before_read.clear()
+        self.ticks(at(19, 0, 30), at(19, 5))
+        self.assertEqual(self.ha.light_writes(), [])
+        on = self.action("s1", A.ON, DIMMER)
+        self.assertEqual((on.state, on.reason), (A.EXPIRED, "missed"))
+
+    def test_reads_refused_at_the_due_time_never_start_late(self):
+        self.enable(one_slot())
+        self.tick(at(18, 0))
+        self.ha.deny_read = {house.OCCUPANCY, DIMMER}
+        self.tick(at(19, 0))  # doesn't raise
+        on = self.action("s1", A.ON, DIMMER)
+        self.assertEqual((on.state, on.reason), (A.EXPIRED, "read_denied"))
+        self.ha.deny_read = set()
+        self.ticks(at(19, 0, 30), at(19, 5))
+        self.assertEqual(self.ha.light_writes(), [])
+
+    def test_one_unreadable_light_expires_while_another_is_cleaned_up(self):
+        self.enable(one_slot() + one_slot(RGB, window=("19:30", "19:30"), sid="s2", name="B"))
+        self.tick(at(19, 0))
+        self.assertTrue(self.ha.is_on(DIMMER))
+        self.ha.deny_read = {RGB}
+        self.tick(at(19, 30))
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+        on = self.action("s2", A.ON, RGB)
+        self.assertEqual((on.state, on.reason), (A.EXPIRED, "read_denied"))
+        self.ha.deny_read = set()
+        self.ticks(at(19, 30, 30), at(19, 35))
+        self.assertEqual(self.ha.light_writes(entity_id=RGB), [])
+
+    def test_refused_read_of_an_owned_light_retries_its_off(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.ha.deny_read = {DIMMER}
+        self.tick(at(19, 30))
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertEqual((off.state, off.reason), (A.RETRY, "read_denied"))
+        self.ha.deny_read = set()
+        self.tick(at(19, 31))
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+
+
+class ReviveTests(LightsCase):
+    """Turning it back on brings back tonight's starts still to come; ones
+    already due stay ended."""
+
+    def test_off_then_on_the_same_evening(self):
+        self.enable(two_slots(second=RGB))
+        self.tick(at(19, 0))
+        LightsConfig.objects.update(enabled=False)
+        engine.cancel_starts("turned_off", now=at(19, 10))
+        b = self.action("b", A.ON, RGB)
+        self.assertEqual((b.state, b.done_at), (A.CANCELLED, at(19, 10)))
+        self.enable()
+        self.assertEqual(engine.revive_starts(at(19, 20)), 1)
+        self.ticks(at(19, 20), at(19, 52))
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=RGB)], ["turn_on", "turn_off"])
+        self.assertEqual(self.action("b", A.OFF, RGB).state, A.DONE)
+
+    def test_starts_already_due_stay_cancelled(self):
+        self.enable(two_slots(second=RGB))
+        self.tick(at(19, 0))
+        LightsConfig.objects.update(enabled=False)
+        engine.cancel_starts("turned_off", now=at(19, 10))
+        self.enable()
+        self.assertEqual(engine.revive_starts(at(19, 40)), 0)
+        self.ticks(at(19, 40), at(20, 0))
+        self.assertEqual(self.ha.light_writes(entity_id=RGB), [])
+        self.assertEqual(self.action("b", A.ON, RGB).state, A.CANCELLED)
+
+    def test_only_turned_off_cancellations_come_back(self):
+        self.enable(two_slots(second=RGB))
+        self.tick(at(19, 0))
+        engine.cancel_starts("home", now=at(19, 10))
+        self.assertEqual(engine.revive_starts(at(19, 20)), 0)
+        self.assertEqual(self.action("b", A.ON, RGB).state, A.CANCELLED)
+
+
 class OccupancyTests(LightsCase):
     def test_home_at_start_time_cancels_with_no_writes(self):
         self.ha.occupancy("home")
@@ -606,6 +783,7 @@ class RestartTests(LightsCase):
         self.tick(at(18, 0))
         self.slow(40)
         self.tick(at(19, 0, 30))  # the first write ends at 19:01:10, after the slot
+        self.tick(at(19, 1, 30))  # the second, left by the slow tick, is too late now
         self.assertEqual(len(self.ha.light_writes("turn_on")), 1)
         self.assertEqual(self.actions(kind=A.ON, state=A.EXPIRED).count(), 1)
 
@@ -618,8 +796,10 @@ class RestartTests(LightsCase):
         before = len(self.ha.light_writes("turn_off"))
         self.slow(40)
         self.tick(at(1, 59, 30, next_day=True))
+        self.tick(at(2, 0, 30, next_day=True))  # the second, left by the slow tick, is past 02:00
         self.assertEqual(len(self.ha.light_writes("turn_off")), before + 1)
-        self.assertEqual(self.actions(kind=A.OFF, state=A.UNCONFIRMED, reason="deadline").count(), 1)
+        # Neither went off (Home Assistant ignores both): both are unconfirmed at 02:00.
+        self.assertEqual(self.actions(kind=A.OFF, state=A.UNCONFIRMED, reason="deadline").count(), 2)
 
     def test_shared_light_due_off_and_on_in_one_tick_turns_off_first(self):
         # A's OFF (19:30) and B's ON (19:31) for the same light fall due in one

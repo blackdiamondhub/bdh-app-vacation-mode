@@ -150,11 +150,11 @@ def matches_on(state, pct, was_dimmable):
     return isinstance(b, (int, float)) and abs(b - brightness_for(pct)) <= BRIGHTNESS_SLACK
 
 
-def read_back(entity_id, check):
-    """Re-read ``entity_id`` up to :data:`CONFIRM_READS` times until ``check(state)``.
+def read_back(entity_id, check, reads=CONFIRM_READS):
+    """Re-read ``entity_id`` up to ``reads`` times until ``check(state)``.
     Returns the last state read (None if none)."""
     last = None
-    for i in range(CONFIRM_READS):
+    for i in range(reads):
         if i:
             sleep(CONFIRM_GAP_S)
         try:

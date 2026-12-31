@@ -92,6 +92,8 @@ class FakeHA:
         self.ignore = set()   # lights that accept a write but don't change
         self.lose_reply = set()  # lights whose write happens but the reply is lost
         self.after_write = []  # fn(service, entity_id) run after each light write reaches HA
+        self.before_read = []  # fn(entity_ids) run as each read arrives (a hanging read moves time on)
+        self.deny_read = set()  # entities the hub refuses to read (the whole read is refused)
         broker.on("ha.get_entity_states", self._read)
         broker.on("ha.call_service", self._call)
 
@@ -149,6 +151,10 @@ class FakeHA:
 
     # --- the broker ops ---------------------------------------------------------
     def _read(self, p):
+        for fn in list(self.before_read):
+            fn(p.get("entity_ids") or ())
+        if self.deny_read & set(p.get("entity_ids") or ()):
+            raise FakeBroker.Error("forbidden", "not allowed to read that entity", 403)
         if self.down:
             raise FakeBroker.Error("ha_error", "Home Assistant isn't answering", 502)
         return {e: copy.deepcopy(self.states[e]) for e in p.get("entity_ids") or () if e in self.states}

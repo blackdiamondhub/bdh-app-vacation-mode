@@ -41,9 +41,11 @@ def toggle_view(request):
             cfg.enabled = want
             cfg.save(update_fields=["enabled", "updated_at"])
         if not want:
-            # For good: turning it back on tonight doesn't bring tonight's starts
-            # back. Lights it has on still go off on time.
+            # Lights it has on still go off on time.
             engine.cancel_starts("turned_off")
+        else:
+            # Back on: tonight's slots whose time is still to come run again.
+            engine.revive_starts()
     return _card(request)
 
 
