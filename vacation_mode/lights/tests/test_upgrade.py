@@ -99,6 +99,7 @@ class UpgradeThroughTheHubTests(HaScreens):
         return self.client.post(url, browser_post(self.manage(), url), follow=True)
 
     def choose(self, picks):
+        limiter.reset()
         lines = [ln for ln in self.card()["desc"]["lines"] if ln["kind"] == "chosen"]
         self.assertTrue(lines, "no light picker on Manage")
         url = lines[0]["url"]
@@ -113,17 +114,24 @@ class UpgradeThroughTheHubTests(HaScreens):
         return [p for p in self.ha.posted if p[0] == "light"] + [p for p in self.ha.legacy if p[0] == "light"]
 
     def upgraded_and_saved(self):
+        """The same steps as test_upgrade_save_then_pick, checked the same way."""
         self.publish(v("2.0.2", *OLD))
         services.install("hello")
+        self.assertEqual(self.refused_steps(), [])
         self.publish(v("2.1.0b1", *NEW), v("2.0.2", *OLD))
         services.update_to("hello", approve=True)
+        self.assertEqual(self.record().version, "2.1.0b1")
+        self.assertEqual(self.refused_steps(), [])
+        self.assertIn("Save and limit", self.manage())
         self.save_manage()
+        self.assertEqual(self.record().ha_held, [])
 
     # --- the path ---------------------------------------------------------------
     def test_a_picked_group_with_an_unpicked_member_is_refused(self):
         """Picking the group (or trying to) never lets a write reach a light that
         isn't picked: the group and any batch with it are refused before HA."""
         self.upgraded_and_saved()
+        self.assertEqual(self.refused_steps(), [])
         self.choose(["light.kitchen_main_lights"])
         self.assertEqual(self.picked(), {"light.kitchen_main_lights"})
         # Then try to add the group: the hub may refuse the whole choice (the
