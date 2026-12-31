@@ -350,6 +350,58 @@ class CleanupStatusTests(UiCase):
         self.assertEqual(notes, ["The other 1 light it used is off (last at 7:30 PM)."])
 
 
+    def test_reused_light_counts_as_off_only_if_its_last_off_confirmed(self):
+        # Like Cooking and Clean-up sharing the kitchen light.
+        slots = [
+            {"id": "a", "name": "Cooking", "window": ["19:00", "19:00"], "dur": [30, 30],
+             "lights": [{"entity_id": DIMMER, "pct": 50}]},
+            {"id": "b", "name": "Clean-up", "after": "a", "edge": "end", "gap": [1, 1], "dur": [20, 20],
+             "lights": [{"entity_id": DIMMER, "pct": 70}, {"entity_id": RGB, "pct": 30}]},
+        ]
+        self.enable(slots)
+        self.ticks(at(19), at(19, 32), timedelta(minutes=1))
+        self.assertEqual(self.action("a", A.OFF, DIMMER).state, A.DONE)
+        self.ha.ignore.add(DIMMER)  # Clean-up's off of it never shows
+        self.ticks(at(19, 51), at(19, 55), timedelta(minutes=1))
+        self.tick(at(2, 0, 30, next_day=True))
+        s = status.summary(at(2, 5, next_day=True))
+        self.assertEqual(s["lights_used"], 1)
+        c = ui.card(now=at(2, 5, next_day=True))
+        notes = [n["text"] for n in c["notes"] if n["tone"] == "ok"]
+        self.assertEqual(notes, ["The other 1 light it used is off (last at 7:51 PM)."])
+        self.assertIn(ui.light_names([DIMMER])[DIMMER], (texts(c)))
+
+    def test_blocked_off_after_two_before_the_next_tick(self):
+        self.broker.pick("pick:light.*", DIMMER)
+        self.enable(one_slot())
+        self.tick(at(19))
+        self.broker.ha_picks[(self.broker._default_instance(), "pick:light.*")].discard(DIMMER)
+        self.tick(at(19, 30))
+        self.tick(at(1, 59, 40, next_day=True))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RETRY)
+        self.assertIn("It keeps trying until 2:00 AM.", (texts(ui.card(now=at(1, 59, 50, next_day=True)))))
+        now = at(2, 0, 5, next_day=True)  # past 02:00; the worker hasn't ticked yet
+        s = status.summary(now)
+        self.assertEqual(s["on_now"], [])
+        self.assertEqual(s["owned_count"], 0)
+        self.assertEqual([(i["entity_id"], i["why"]) for i in s["may_be_on"]], [(DIMMER, A.BLOCKED)])
+        t = (texts(ui.card(now=now)))
+        self.assertNotIn("keeps trying", t)
+        self.assertNotIn("will still try", t)
+        self.assertIn("may still be on", t)
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RETRY)  # nothing saved
+
+    def test_overdue_off_after_two_before_the_next_tick_isnt_on_now(self):
+        self.enable(one_slot())
+        self.tick(at(19))
+        self.ha.ignore.add(DIMMER)
+        self.tick(at(19, 30))
+        now = at(2, 0, 10, next_day=True)
+        s = status.summary(now)
+        self.assertEqual((s["on_now"], s["owned_count"]), ([], 0))
+        self.assertEqual([(i["entity_id"], i["why"]) for i in s["may_be_on"]], [(DIMMER, A.UNCONFIRMED)])
+        self.assert_may_be_on(ui.card(now=now))
+
 class BackOnTests(UiCase):
     def test_back_on_after_the_last_start_says_tomorrow(self):
         slots = one_slot(name="Dinner") + one_slot(RGB, window=("19:40", "19:40"), sid="s2", name="Late")

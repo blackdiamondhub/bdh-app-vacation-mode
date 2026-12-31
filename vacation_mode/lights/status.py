@@ -69,7 +69,7 @@ def summary(now=None):
         if tz is not None:
             out["state"] = ("off" if not cfg.enabled else "builtin" if engine.builtin_backend() else "no_plan")
         return out
-    actions = list(night.actions.all())
+    actions = _as_of(night, list(night.actions.all()), now)
     _fill(out, night, actions)
     if tz is None:
         return out
@@ -84,6 +84,21 @@ def summary(now=None):
         out["state"] = night.occupancy or "waiting"
     out["all_off_confirmed"] = (out["state"] == "done" and not out["may_be_on"] and not out["on_now"])
     return out
+
+
+def _as_of(night, actions, now):
+    """The actions as they stand at ``now``: past 02:00 an off still owed for a
+    light it has on is given up, even before the worker's next tick records it
+    (unconfirmed, or blocked if the hub was refusing it). Nothing is saved."""
+    if now < night.off_cutoff:
+        return actions
+    by_id = {a.id: a for a in actions}
+    for a in actions:
+        on = by_id.get(a.pair_id)
+        if a.kind == A.OFF and a.state in A.PENDING and on is not None and on.state == A.OWNED:
+            a.state = A.BLOCKED if a.reason == "not_allowed" else A.UNCONFIRMED
+            a.done_at = a.done_at or night.off_cutoff
+    return actions
 
 
 def _warned(now):
@@ -135,12 +150,18 @@ def _fill(out, night, actions):
             out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": a.state})
         if a.kind == A.OFF and a.state == A.RETRY and a.reason == "not_allowed":
             out["blocked_offs"].append({"entity_id": a.entity_id, "slot": a.slot})
-    offs_done = [a.done_at for a in actions if a.kind == A.OFF and a.state == A.DONE and a.done_at]
+    # A light counts as off only if every off it was owed is confirmed: a light
+    # reused by a later slot whose off didn't confirm, or that it still has on, isn't.
+    not_off = ({i["entity_id"] for i in out["may_be_on"]} | {i["entity_id"] for i in out["on_now"]}
+               | {i["entity_id"] for i in out["blocked_offs"]})
+    off_lights = {a.entity_id for a in actions if a.kind == A.OFF and a.state == A.DONE} - not_off
+    offs_done = [a.done_at for a in actions
+                 if a.kind == A.OFF and a.state == A.DONE and a.done_at and a.entity_id in off_lights]
     out.update(evening=night.evening.isoformat(), relinquished=dict(night.relinquished),
                ha_down_since=night.ha_down_since, occupancy=night.occupancy or None,
                occupancy_since=night.occupancy_since, off_cutoff=night.off_cutoff,
                # Lights it turned off and confirmed off (not ones it let go of).
-               lights_used=len({a.entity_id for a in actions if a.kind == A.OFF and a.state == A.DONE}),
+               lights_used=len(off_lights),
                last_off_at=max(offs_done) if offs_done else None,
                owned_count=len({a.entity_id for a in actions if a.kind == A.ON and still_owned(a)}),
                wrote=any(a.kind == A.ON and a.state in (A.OWNED, A.DONE, A.RELEASED, A.RELINQUISHED,
