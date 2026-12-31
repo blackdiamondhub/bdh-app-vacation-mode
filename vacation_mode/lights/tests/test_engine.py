@@ -7,6 +7,8 @@ from unittest import TestCase, mock
 
 from bdh_sdk import ha
 from bdh_sdk.rpc import PermissionDenied
+from bdh_sdk.testing import FakeBroker
+from django.db import connections
 
 from vacation_mode.models import LightsConfig, NightPlan, PlanAction as A
 
@@ -1531,6 +1533,127 @@ class DimmerLimitTests(LightsCase):
         self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
 
 
+    def drifting(self, levels, then):
+        """Readings of the dimmer while it's on: ``levels`` in turn, then ``then``."""
+        left = list(levels)
+
+        def read(ids):
+            s = self.ha.states[DIMMER]
+            if DIMMER in ids and s["state"] == "on":
+                s["attributes"]["brightness"] = left.pop(0) if left else then
+        self.ha.before_read.append(read)
+
+    def test_a_clamped_dimmer_read_several_times_keeps_its_first_reading_and_its_off(self):
+        # The reviewer's case: 10 % asked, a 35 % minimum. While it's confirmed
+        # it reads 89, 158, 158; it settles back at 89. The first reading is
+        # the baseline; the later ones never replace it.
+        self.ha.min_level[DIMMER] = 89
+        self.drifting([89, 158, 158], then=89)
+        self.enable(one_slot(pct=10))
+        self.tick(at(19, 0))
+        on = self.action("s1", A.ON, DIMMER)
+        self.assertEqual(on.state, A.UNCONFIRMED)
+        self.assertEqual(on.fingerprint, {"state": "on", "brightness": 89})
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 89})
+
+    def test_a_start_cut_short_after_its_first_reading_keeps_that_reading(self):
+        # Cut short right after the first reading (89): later ticks read 158,
+        # then 89 again. 89 stays the baseline, so the off still goes.
+        self.ha.min_level[DIMMER] = 89
+        self.drifting([89, 158], then=89)
+        cut = []
+
+        def cut_short(seconds):
+            if not cut:
+                cut.append(1)
+                raise RuntimeError("cut short")
+        self._patch("vacation_mode.lights.house.sleep", cut_short)
+        self.enable(one_slot(pct=10))
+        self.tick(at(19, 0))
+        self.assertTrue(cut)
+        on = self.action("s1", A.ON, DIMMER)
+        self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "interrupted"))
+        self.assertEqual(on.fingerprint, {"state": "on", "brightness": 89})
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 89})
+
+    def test_a_dimmer_still_ramping_when_first_read_keeps_its_off(self):
+        # First read on its way up (40), then at the 50 % asked for (128): it's
+        # about as asked at its slot's end, so it still gets its off.
+        self.drifting([40], then=128)
+        self.enable(one_slot(pct=50))
+        self.tick(at(19, 0))
+        on = self.action("s1", A.ON, DIMMER)
+        self.assertEqual(on.state, A.OWNED)
+        self.assertEqual(on.fingerprint, {"state": "on", "brightness": 40})
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+
+
+class FinalPassThreadTests(LightsCase):
+    """The last pass runs on its own thread: a tick stuck in a read doesn't hold
+    it up (the reviewer's case: a tick from 01:59:44 with a 16 s read)."""
+
+    def in_thread(self, fn):
+        conn = connections["default"]
+        conn.inc_thread_sharing()
+        self.addCleanup(conn.dec_thread_sharing)
+        box = {}
+
+        def run():
+            connections["default"] = conn  # the test's database (as a live server does)
+            try:
+                box["out"] = fn()
+            except BaseException as exc:  # noqa: BLE001 - handed back to the test
+                box["error"] = exc
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 30)
+        return th, box
+
+    def test_a_tick_stuck_in_its_read_doesnt_hold_up_the_last_pass(self):
+        slots = one_slot()
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        self.enable(slots)
+        self.tick(at(19, 0))
+        self.ha.down = True  # nothing answers from the slot's end until the last pass
+        self.tick(at(19, 30))
+        self.ha.down = False
+        reading, release, stuck = threading.Event(), threading.Event(), []
+
+        def stuck_read(ids):
+            if not stuck:  # the tick's own read: 16 s on its clock
+                stuck.append(1)
+                reading.set()
+                release.wait(20)
+                self.elapsed += 16
+        self.ha.before_read.append(stuck_read)
+        self.addCleanup(release.set)
+        th, box = self.in_thread(lambda: self.tick(at(1, 59, 44, next_day=True)))
+        self.assertTrue(reading.wait(10), "the tick never read")
+        # The worker's last-pass thread, while the tick is still reading.
+        with mock.patch("django.db.close_old_connections"):
+            worker.final_once(at(1, 59, 45, next_day=True))
+        self.assertTrue(th.is_alive(), "the tick should still be stuck")
+        self.assertEqual(sorted(w[1] for w in self.ha.light_writes("turn_off")), sorted([DIMMER, RGB]))
+        self.assertFalse(self.ha.is_on(DIMMER) or self.ha.is_on(RGB))
+        release.set()
+        th.join(30)
+        self.assertNotIn("error", box)
+        for eid in (DIMMER, RGB):
+            off = self.action("s1", A.OFF, eid)
+            self.assertLess(off.attempted_at, at(2, 0, next_day=True))
+            self.assertNotEqual(off.state, A.RELINQUISHED)
+
 class FinalPassConcurrentTests(LightsCase):
     """In the last pass every owed off goes out at once, with no read first:
     lights that are slow to answer can't cost the others their off. Real time
@@ -1587,7 +1710,7 @@ class FinalPassConcurrentTests(LightsCase):
                 self.assertLess(off.attempted_at, cutoff)
         self.assertEqual(sorted(w[1] for w in self.ha.light_writes("turn_off")), sorted(lights))
 
-    def test_a_write_hanging_past_the_wait_doesnt_cost_another_light_its_off(self):
+    def test_a_write_hanging_past_its_limit_isnt_counted_and_goes_again(self):
         slow, other = DIMMER, RGB
         self.owed_offs_until_the_last_pass([slow, other])
         hung = []
@@ -1595,19 +1718,61 @@ class FinalPassConcurrentTests(LightsCase):
         def hanging_write(svc, eid):
             if not hung and svc == "turn_off" and eid == slow:
                 hung.append(1)
-                time.sleep(engine.FINAL_REPLY_WAIT_S + 1)
+                time.sleep(engine.FINAL_IO_LIMIT_S + 1)
         self.ha.after_write.append(hanging_write)
-        started = time.monotonic()
         self.tick(at(1, 59, 45, next_day=True))
-        self.assertLess(time.monotonic() - started, engine.FINAL_REPLY_WAIT_S + 0.9)
         self.assertTrue(hung)
+        cutoff = at(2, 0, next_day=True)
         self.assertFalse(self.ha.is_on(other))
-        self.assertLess(self.action("s1", A.OFF, other).attempted_at, at(2, 0, next_day=True))
-        time.sleep(1.2)  # the hung write ends; it went out once, and isn't sent again
-        self.run_to_two()
-        self.assertEqual(len(self.ha.light_writes("turn_off", slow)), 1)
+        self.assertLess(self.action("s1", A.OFF, other).attempted_at, cutoff)
+        # No answer in time: not sent as far as the hub knows, so it went again.
+        self.assertEqual(len(self.ha.light_writes("turn_off", slow)), 2)
         self.assertFalse(self.ha.is_on(slow))
+        off = self.action("s1", A.OFF, slow)
+        self.assertEqual(off.tries, 2)
+        self.assertLess(off.attempted_at, cutoff)
 
+    def test_a_late_refusal_is_consumed_and_the_off_goes_again(self):
+        # The reviewer's case: the first off is answered with a refusal only after
+        # the call's limit. That isn't "sent": it's tried again before 02:00.
+        refused, other = DIMMER, RGB
+        self.owed_offs_until_the_last_pass([refused, other])
+        real, first = self.ha._call, []
+
+        def call(p):
+            if p.get("service") == "turn_off" and p.get("entity_id") == refused and not first:
+                first.append(1)
+                time.sleep(engine.FINAL_IO_LIMIT_S + 1.5)
+                raise FakeBroker.Error("forbidden", "not allowed", 403)
+            return real(p)
+        self.broker.on("ha.call_service", call)
+        self.tick(at(1, 59, 45, next_day=True))
+        self.assertTrue(first)
+        cutoff = at(2, 0, next_day=True)
+        for eid in (refused, other):
+            with self.subTest(eid):
+                self.assertFalse(self.ha.is_on(eid))
+                self.assertLess(self.action("s1", A.OFF, eid).attempted_at, cutoff)
+
+    def test_a_write_that_never_answers_is_unconfirmed_after_two(self):
+        self.owed_offs_until_the_last_pass([DIMMER])
+        self.ha.ignore.add(DIMMER)  # still on
+
+        def hang(svc, eid):
+            if svc == "turn_off":
+                time.sleep(3.5)
+        self.ha.after_write.append(hang)
+        started = time.monotonic()
+        self.tick(at(1, 59, 57, next_day=True))  # 3 s left
+        self.assertLess(time.monotonic() - started, 3 + engine.FINAL_IO_LIMIT_S)
+        self.assertGreaterEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertNotIn(off.pk, engine._final_seen.get(off.night_id, ()))
+        self.assertFalse(engine._final_sent(off.night, off))
+        self.ha.after_write.clear()
+        self.tick(at(2, 0, 30, next_day=True))
+        off.refresh_from_db()
+        self.assertEqual((off.state, off.reason), (A.UNCONFIRMED, "deadline"))
     def test_a_light_let_go_of_gets_no_off_in_the_last_pass(self):
         self.owed_offs_until_the_last_pass([DIMMER, RGB])
         # Changed by hand (as _relinquish leaves it): no longer owed.
@@ -1769,7 +1934,8 @@ class FinalPassTests(LightsCase):
                                 at(1, 59, 46, next_day=True))
         self.assertTrue(engine._confirming[0].is_alive(), "the reply should still be outstanding")
         self.assertLess(wakes[-1], at(2, 0, next_day=True))
-        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, RGB])
+        # The last pass sends every off still owed (the dimmer's again: unconfirmed).
+        self.assertEqual(len(self.ha.light_writes("turn_off", RGB)), 1)
         self.assertFalse(self.ha.is_on(RGB))
         self.release.set()
         for th in list(engine._confirming):
@@ -1839,6 +2005,24 @@ class FinalPassCrossingTests(LightsCase):
             t = end + timedelta(seconds=w)
         return waits
 
+    def lost_once(self, eid, delay=0):
+        """The first off to ``eid`` isn't carried out and its reply is lost
+        (taking ``delay`` seconds of the tick's time)."""
+        real, first = self.ha._call, []
+
+        def call(p):
+            if p.get("service") == "turn_off" and p.get("entity_id") == eid and not first:
+                first.append(1)
+                self.ha.writes.append(("turn_off", eid, {}))
+                self.elapsed += delay
+                raise FakeBroker.Error("ha_error", "timed out waiting for Home Assistant", 504)
+            return real(p)
+        self.broker.on("ha.call_service", call)
+
+    def final_sent(self, eid):
+        a = self.off(eid).get()
+        return engine._final_sent(a.night, a)
+
     def test_a_tick_that_crosses_into_the_last_pass_after_skipping_an_off(self):
         self.both_on()
         # RGB's off got no reply; its retry would be after 02:00. It sorts first.
@@ -1847,21 +2031,24 @@ class FinalPassCrossingTests(LightsCase):
         # The dimmer's off retries at 1:59:40: it goes in the tick's second sweep.
         self.off(DIMMER).update(state=A.RETRY, reason="no_reply", tries=1,
                                 attempted_at=at(1, 58, 40, next_day=True), next_try=at(1, 59, 40, next_day=True))
-        # RGB was refused earlier; its probe answers slowly (01:59:30 -> 01:59:41).
+        # RGB was refused earlier; its probe answers slowly (01:59:35 -> 01:59:46).
         night = A.objects.first().night
         engine._unreadable[night.pk] = {RGB}
-        self.ha.before_read.append(lambda ids: set(ids) == {RGB} and setattr(self, "elapsed", self.elapsed + 11))
-        self.slow(5)  # the dimmer's write takes the tick past 01:59:45
+        probed = []
+
+        def slow_probe(ids):
+            if set(ids) == {RGB} and not probed:
+                probed.append(1)
+                self.elapsed += 11
+        self.ha.before_read.append(slow_probe)
+        self.slow(5)  # the dimmer's write takes 5 s
         out, end = self.timed_tick(at(1, 59, 30, next_day=True))
         self.assertGreaterEqual(end, at(1, 59, 45, next_day=True))
-        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])  # RGB skipped at 1:59:41
-        self.assertEqual(worker.next_wait(out, now=end), 0)  # its last pass now, not after 02:00
-        self.ha.before_read.clear()
-        self.ha.after_write.clear()
-        out, end = self.timed_tick(end)
         self.assertLess(end, at(2, 0, next_day=True))
+        # The tick ran into the last pass, so RGB's off went before it ended.
         self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, RGB])
         self.assertFalse(self.ha.is_on(RGB))
+        self.assertTrue(self.final_sent(RGB))
 
     def test_a_read_failure_that_crosses_into_the_last_pass(self):
         self.both_on()
@@ -1879,103 +2066,134 @@ class FinalPassCrossingTests(LightsCase):
         self.ha.before_read.append(hanging_then_down)
         out = self.tick(at(1, 59, 40, next_day=True))
         self.assertEqual(out["occupancy"], "ha_down")
-        self.assertEqual(out["wake_at"], at(1, 59, 50, next_day=True))  # tried again, still before 02:00
+        # The worker's own thread has the last pass due: it doesn't wait for a tick.
+        self.assertEqual(engine.final_at(at(1, 59, 47, next_day=True)), at(1, 59, 45, next_day=True))
         self.ha.down = False
-        self.tick(out["wake_at"])
+        self.assertTrue(engine.final_pass(at(1, 59, 48, next_day=True)))
         self.assertEqual(sorted(w[1] for w in self.ha.light_writes("turn_off")), sorted([DIMMER, RGB]))
+        self.assertIsNone(engine.final_at(at(1, 59, 49, next_day=True)))
 
-    def test_an_uncertain_off_isnt_sent_twice_in_one_tick(self):
+    def test_an_off_with_no_answer_in_the_last_pass_goes_again_until_two(self):
         self.both_on()
         self.off(DIMMER).update(state=A.RETRY, reason="no_reply", tries=1,
                                 attempted_at=at(1, 59, 10, next_day=True), next_try=at(2, 0, 10, next_day=True))
         self.ha.ignore.add(DIMMER)      # HA still shows it on...
         self.ha.lose_reply.add(DIMMER)  # ...and the reply doesn't come back
-        # RGB's off comes due while the dimmer's write is out: it still gets its try.
+        # RGB's off isn't due until 1:59:47: in the last pass it goes anyway.
         self.off(RGB).update(due=at(1, 59, 47, next_day=True))
         self.slow(3)
         self.tick(at(1, 59, 45, next_day=True))
-        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
+        self.assertGreaterEqual(len(self.ha.light_writes("turn_off", DIMMER)), 2)
         self.assertEqual(len(self.ha.light_writes("turn_off", RGB)), 1)
         self.assertFalse(self.ha.is_on(RGB))
+        self.assertTrue(self.final_sent(RGB))
+        self.assertFalse(self.final_sent(DIMMER))  # never answered: not counted as sent
+        self.ha.after_write.clear()
+        self.tick(at(2, 0, 30, next_day=True))
+        off = self.off(DIMMER).get()
+        self.assertEqual((off.state, off.reason), (A.UNCONFIRMED, "deadline"))
 
-    def test_a_held_back_second_write_leaves_the_last_pass_owed(self):
+    def test_a_lost_reply_just_before_the_last_pass_leaves_it_owed(self):
         self.enable(one_slot())
         self.tick(at(19, 0))
         # The off goes at 1:59:43 (before the last pass); its reply is lost at
-        # 1:59:46 and HA still shows the light on.
-        self.ha.ignore.add(DIMMER)
-        self.ha.lose_reply.add(DIMMER)
-        self.slow(3)
+        # 1:59:46 and the light is still on.
+        self.lost_once(DIMMER, delay=3)
         out, end = self.timed_tick(at(1, 59, 43, next_day=True))
         self.assertGreaterEqual(end, at(1, 59, 45, next_day=True))
-        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)  # not twice in the tick
-        self.assertEqual(worker.next_wait(out, now=end), 0)  # its last pass is still owed
-        self.ha.ignore.clear()
-        self.ha.lose_reply.clear()
-        self.ha.after_write.clear()
-        out, end = self.timed_tick(end)
         self.assertLess(end, at(2, 0, next_day=True))
-        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 2)  # one per tick
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 2)  # the last pass sent it again
         self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertTrue(self.final_sent(DIMMER))
 
-    def test_an_off_sent_inside_the_last_pass_counts_however_it_got_there(self):
+    def test_a_ticks_off_that_would_go_inside_the_last_pass_is_left_to_it(self):
         self.enable(one_slot())
         self.tick(at(19, 0))
-        self.ha.ignore.add(DIMMER)
-        self.ha.lose_reply.add(DIMMER)
         reads = []
 
         def slow_fresh_read(ids):
             if DIMMER in ids:
                 reads.append(1)
-                if len(reads) == 2:  # the fresh read right before the write
+                if len(reads) == 2:  # the fresh read right before the tick's write
                     self.elapsed += 2
         self.ha.before_read.append(slow_fresh_read)
-        # It's looked at at 1:59:44 (before the pass) and sent at 1:59:46 (in it).
+        # It's looked at at 1:59:44 and would be sent at 1:59:46, in the last pass.
         out, end = self.timed_tick(at(1, 59, 44, next_day=True))
         self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
-        self.assertIsNone(out["wake_at"])  # its last pass happened: no extra wake
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertTrue(self.final_sent(DIMMER))
+        self.assertIsNone(out["wake_at"])
 
-    def slow_journal(self, seconds):
-        """The save that marks an off as being sent takes ``seconds``."""
+    def slow_journal(self, seconds, only=A.ATTEMPTING):
+        """Each save of an off (only those marking it as being sent, unless
+        ``only`` is None) takes ``seconds``."""
         real = A.save
         case = self
 
         def save(this, *args, **kw):
             real(this, *args, **kw)
-            if this.kind == A.OFF and this.state == A.ATTEMPTING:
+            if this.kind == A.OFF and (only is None or this.state == only):
                 case.elapsed += seconds
         self._patch("vacation_mode.models.PlanAction.save", save)
 
-    def test_an_off_whose_journal_save_crosses_into_the_last_pass_counts(self):
+    def test_an_off_whose_journal_save_crosses_into_the_last_pass_goes_in_it(self):
         self.enable(one_slot())
         self.tick(at(19, 0))
-        self.ha.ignore.add(DIMMER)
-        self.ha.lose_reply.add(DIMMER)
         self.slow_journal(1.2)
-        out, end = self.timed_tick(at(1, 59, 44, next_day=True))  # sent at 1:59:45.2
+        out, end = self.timed_tick(at(1, 59, 44, next_day=True))  # would be sent at 1:59:45.2
         self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
-        self.assertIsNone(out["wake_at"])  # its last pass happened: no extra wake
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertTrue(self.final_sent(DIMMER))
+        self.assertIsNone(out["wake_at"])
 
-    def test_an_off_whose_journal_save_crosses_two_is_never_sent(self):
-        self.enable(one_slot())
-        self.tick(at(19, 0))
-        self.slow_journal(1)
-        self.tick(at(1, 59, 59, next_day=True) + timedelta(milliseconds=500))
-        self.assertEqual(self.ha.light_writes("turn_off"), [])  # would have gone at 2:00:00.5
-        off = self.action("s1", A.OFF, DIMMER)
-        self.assertNotEqual(off.state, A.ATTEMPTING)
-        self.assertEqual((off.state, off.reason, off.tries), (A.UNCONFIRMED, "deadline", 0))
+    def sends_at(self, start):
+        """When each off was sent, on the tick's clock."""
+        e0, sent = self.elapsed, []
+        self.ha.after_write.append(
+            lambda svc, eid: svc == "turn_off" and sent.append((eid, start + timedelta(seconds=self.elapsed - e0))))
+        return sent
+
+    def test_half_a_second_before_two_with_slow_saves_every_off_still_goes(self):
+        # The reviewer's case: every save of an off takes 0.3 s and half a second
+        # is left. The offs go first, the saves after.
+        self.both_on()
+        self.slow_journal(0.3, only=None)
+        start = at(1, 59, 59, next_day=True) + timedelta(milliseconds=500)
+        sent = self.sends_at(start)
+        self.tick(start)
+        self.assertEqual(sorted(e for e, _ in sent), sorted([DIMMER, RGB]))
+        self.assertTrue(all(when < at(2, 0, next_day=True) for _, when in sent), sent)
+        self.assertFalse(self.ha.is_on(DIMMER) or self.ha.is_on(RGB))
+
+    def test_a_restart_half_a_second_before_two_with_slow_saves_still_sends_every_off(self):
+        # A restart left both offs mid-write; settling them takes 0.3 s each.
+        self.both_on()
+        self.off(DIMMER).update(state=A.ATTEMPTING, attempted_at=at(1, 59, 40, next_day=True))
+        self.off(RGB).update(state=A.ATTEMPTING, attempted_at=at(1, 59, 40, next_day=True))
+        self.slow_journal(0.3, only=None)
+        start = at(1, 59, 59, next_day=True) + timedelta(milliseconds=500)
+        sent = self.sends_at(start)
+        self.tick(start)
+        self.assertEqual(sorted(e for e, _ in sent), sorted([DIMMER, RGB]))
+        self.assertTrue(all(when < at(2, 0, next_day=True) for _, when in sent), sent)
+        self.assertFalse(self.ha.is_on(DIMMER) or self.ha.is_on(RGB))
 
     def test_a_refusal_in_the_last_pass_isnt_its_last_pass(self):
         self.enable(one_slot())
         self.tick(at(19, 0))
-        real = house.call
-        self._patch("vacation_mode.lights.house.call",
-                    lambda svc, eid, data=None: ("denied", "refused") if svc == "turn_off" else real(svc, eid, data))
-        out, end = self.timed_tick(at(1, 59, 46, next_day=True))
+        real, calls = house.call, []
+
+        def refused(svc, eid, data=None, **kw):
+            if svc != "turn_off":
+                return real(svc, eid, data, **kw)
+            calls.append(self.elapsed)
+            self.elapsed += 4  # each refusal takes 4 s of the pass's time
+            return "denied", "refused"
+        self._patch("vacation_mode.lights.house.call", refused)
+        self.tick(at(1, 59, 46, next_day=True))
         self.assertEqual(self.ha.light_writes("turn_off"), [])  # nothing was sent
-        self.assertEqual(out["wake_at"], at(1, 59, 49, next_day=True))  # tried again before 02:00
+        self.assertGreaterEqual(len(calls), 2)  # tried again before 02:00
+        self.assertFalse(self.final_sent(DIMMER))
 
     def test_a_late_read_failure_still_leaves_one_try_before_two(self):
         self.enable(one_slot())
@@ -1990,20 +2208,28 @@ class FinalPassCrossingTests(LightsCase):
         self.ha.before_read.append(hanging_then_down)
         out, end = self.timed_tick(at(1, 59, 40, next_day=True))
         self.assertEqual(out["occupancy"], "ha_down")
-        self.assertEqual(out["wake_at"], at(1, 59, 59, next_day=True))  # not 02:00:01 (dropped)
         self.ha.down = False
-        self.tick(out["wake_at"])
+        # The worker's last-pass thread, at 01:59:58.5.
+        with mock.patch("django.db.close_old_connections"):
+            self.assertEqual(worker.final_once(end + timedelta(milliseconds=500)), worker.FINAL_AGAIN_S)
         self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
         self.assertFalse(self.ha.is_on(DIMMER))
 
     def test_failures_in_the_last_pass_back_off_and_stop_at_two(self):
         self.enable(one_slot())
         self.tick(at(19, 0))
-        self.ha.down = True
-        waits = self.run_worker(at(1, 59, 45, next_day=True), at(2, 0, next_day=True))
-        self.assertTrue(all(w >= 1 for _, w in waits), waits)
-        self.assertLessEqual(len(waits), 7)
+        tries = []
 
+        def down(p):
+            tries.append(self.elapsed)
+            self.elapsed += 5
+            raise FakeBroker.Error("ha_error", "Home Assistant isn't answering", 502)
+        self.broker.on("ha.call_service", down)
+        started = time.monotonic()
+        out = self.tick(at(1, 59, 45, next_day=True))
+        self.assertEqual(len(tries), 3)  # 1:59:45, :50, :55; not at 02:00
+        self.assertGreaterEqual(time.monotonic() - started, 2 * engine.FINAL_AGAIN_S)
+        self.assertIsNone(out["wake_at"])
     def test_fast_read_failures_back_off(self):
         self.both_on()
         self.ha.down = True  # every read fails at once; the dimmer's off is overdue from 19:30

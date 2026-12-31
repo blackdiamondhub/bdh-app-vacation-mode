@@ -65,3 +65,44 @@ class NextWaitTests(SimpleTestCase):
     def test_counts_from_when_the_tick_ended(self):
         out = {"at": self.now + timedelta(seconds=10), "wake_at": self.now + timedelta(seconds=17)}
         self.assertEqual(worker.next_wait(out), 7)
+
+
+class FinalOnceTests(SimpleTestCase):
+    """The last pass before 02:00 has a thread of its own (it never waits for a tick)."""
+    now = datetime(2027, 1, 1, 9, 59, 45, tzinfo=timezone.utc)
+
+    def run_final(self, final_at, final_pass=None):
+        with mock.patch("vacation_mode.lights.engine.final_at", return_value=final_at), \
+                mock.patch("vacation_mode.lights.engine.final_pass", side_effect=final_pass) as fp, \
+                mock.patch("django.db.close_old_connections"):
+            return worker.final_once(self.now), fp
+
+    def test_nothing_owed_looks_again_as_usual(self):
+        wait, fp = self.run_final(None)
+        self.assertEqual(wait, worker.TICK_S)
+        fp.assert_not_called()
+
+    def test_waits_until_it_is_due(self):
+        wait, fp = self.run_final(self.now + timedelta(seconds=12))
+        self.assertEqual(wait, 12)
+        fp.assert_not_called()
+
+    def test_due_runs_it_and_looks_again_soon(self):
+        wait, fp = self.run_final(self.now - timedelta(seconds=1))
+        self.assertEqual(wait, worker.FINAL_AGAIN_S)
+        fp.assert_called_once_with(self.now)
+
+    def test_a_failing_pass_is_logged_and_tried_again_soon(self):
+        with self.assertLogs("vacation_mode.lights.worker"):
+            wait, fp = self.run_final(self.now, final_pass=RuntimeError("boom"))
+        self.assertEqual(wait, worker.FINAL_AGAIN_S)
+
+    def test_start_runs_both_threads(self):
+        import threading
+        ran = {"tick": threading.Event(), "final": threading.Event()}
+        with mock.patch.object(worker, "_loop", lambda: ran["tick"].set()), \
+                mock.patch.object(worker, "_final_loop", lambda: ran["final"].set()):
+            self.addCleanup(worker.stop)
+            worker.start()
+            self.assertTrue(ran["tick"].wait(5))
+            self.assertTrue(ran["final"].wait(5))

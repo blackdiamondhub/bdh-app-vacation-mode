@@ -132,11 +132,14 @@ def approved():
     return on & off
 
 
-def call(service, entity_id, data=None):
+def call(service, entity_id, data=None, deadline=None):
     """One write. Returns ``"ok"``, ``"denied"`` (the hub refused: nothing was
-    sent) or ``"unknown"`` (failed, or it may still have happened)."""
+    sent) or ``"unknown"`` (failed, or it may still have happened). With a
+    ``deadline`` (``time.monotonic()``), the call itself ends by then: one that
+    hasn't answered is ``"unknown"``."""
+    kw = {} if deadline is None else {"deadline": deadline}
     try:
-        ok, err = ha.call_service("light", service, entity_id, data or None, path=PATH)
+        ok, err = ha.call_service("light", service, entity_id, data or None, path=PATH, **kw)
     except PermissionDenied as exc:
         log.warning("presence lighting: %s %s refused: %s", service, entity_id, exc)
         return "denied", str(exc)
@@ -171,17 +174,24 @@ def near_on(state, pct, was_dimmable):
     return abs(b - brightness_for(pct)) <= CHANGE_SLACK
 
 
-def read_back(entity_id, check, reads=CONFIRM_READS):
+def read_back(entity_id, check, reads=CONFIRM_READS, seen=None):
     """Re-read ``entity_id`` up to ``reads`` times until ``check(state)``.
-    Returns the last state read (None if none)."""
+    ``seen(state)`` is called with each reading as it comes in (the engine keeps
+    the first one that shows the light on). Returns the last state read (None
+    if none)."""
     last = None
     for i in range(reads):
         if i:
             sleep(CONFIRM_GAP_S)
         try:
-            last = read([entity_id]).get(entity_id) or last
+            st = read([entity_id]).get(entity_id)
         except (HADown, PermissionDenied):
             continue
-        if last is not None and check(last):
-            return last
+        if st is None:
+            continue
+        last = st
+        if seen is not None:
+            seen(st)
+        if check(st):
+            return st
     return last
