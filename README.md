@@ -95,8 +95,12 @@ Rollout (beta, Sun Peaks only):
    as a dry run: at a time the lodge may be switched (Stefan's OK), start Away and then
    Home through the app's `api/execute/` (`{"mode": "vacation"}`, then `"home"`; Sun
    Peaks' own page uses AppDaemon). Every step must succeed, and the hub's audit log must
-   show no refused `ha.call` for the app. This checks the current season's steps; the
-   other season's are checked in hub CI (`test_upgrade`, both seasons, zero picks).
+   show no refused `ha.call` for the app. This live run is needed only for the season
+   Sun Peaks is in. The other season is covered by hub CI instead: `test_upgrade`
+   (`test_full_mode_runs_both_seasons_with_no_lights_picked`) runs complete Away and Home
+   step runs for both seasons through the hub broker after the upgrade and a zero-pick
+   Save, and fails on any refused call or failed step. Check that test passed in the
+   PR's hub CI job before the soak.
    Also send Away and Home (or Plan an arrival) through the AppDaemon page and check the
    lodge mode follows.
 4. Resolve each light the suggested plan uses to a controllable single light before
