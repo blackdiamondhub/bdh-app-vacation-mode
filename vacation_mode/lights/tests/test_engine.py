@@ -1346,6 +1346,113 @@ class FinalPassTests(LightsCase):
         self.assertEqual(order, [f"turn_off {DIMMER}", "probe"])
 
 
+class FinalPassCrossingTests(LightsCase):
+    """The last pass before 02:00 happens once for every off still owed, even when
+    a tick crosses into it after skipping one; a light gets one write per tick;
+    a read that fails fast never makes the worker spin."""
+
+    def both_on(self):
+        slots = one_slot()
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        self.enable(slots)
+        self.tick(at(19, 0))
+        self.assertTrue(self.ha.is_on(DIMMER) and self.ha.is_on(RGB))
+
+    def off(self, eid):
+        return A.objects.filter(slot="s1", kind=A.OFF, entity_id=eid)
+
+    def timed_tick(self, start):
+        """A tick, and when it ended on the tick's own clock."""
+        e0 = self.elapsed
+        out = self.tick(start)
+        return out, start + timedelta(seconds=self.elapsed - e0)
+
+    def run_worker(self, start, until):
+        """The worker's loop: each wait counts from when the last tick ended."""
+        t, waits = start, []
+        while t < until:
+            out, end = self.timed_tick(t)
+            w = worker.next_wait(out, now=end)
+            waits.append((end, w))
+            t = end + timedelta(seconds=w)
+        return waits
+
+    def test_a_tick_that_crosses_into_the_last_pass_after_skipping_an_off(self):
+        self.both_on()
+        # RGB's off got no reply; its retry would be after 02:00. It sorts first.
+        self.off(RGB).update(due=at(19, 20), state=A.RETRY, reason="no_reply", tries=1,
+                             attempted_at=at(1, 59, 10, next_day=True), next_try=at(2, 0, 10, next_day=True))
+        # The dimmer's off retries at 1:59:40: it goes in the tick's second sweep.
+        self.off(DIMMER).update(state=A.RETRY, reason="no_reply", tries=1,
+                                attempted_at=at(1, 58, 40, next_day=True), next_try=at(1, 59, 40, next_day=True))
+        # RGB was refused earlier; its probe answers slowly (01:59:30 -> 01:59:41).
+        night = A.objects.first().night
+        engine._unreadable[night.pk] = {RGB}
+        self.ha.before_read.append(lambda ids: set(ids) == {RGB} and setattr(self, "elapsed", self.elapsed + 11))
+        self.slow(5)  # the dimmer's write takes the tick past 01:59:45
+        out, end = self.timed_tick(at(1, 59, 30, next_day=True))
+        self.assertGreaterEqual(end, at(1, 59, 45, next_day=True))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])  # RGB skipped at 1:59:41
+        self.assertEqual(worker.next_wait(out, now=end), 0)  # its last pass now, not after 02:00
+        self.ha.before_read.clear()
+        self.ha.after_write.clear()
+        out, end = self.timed_tick(end)
+        self.assertLess(end, at(2, 0, next_day=True))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, RGB])
+        self.assertFalse(self.ha.is_on(RGB))
+
+    def test_a_read_failure_that_crosses_into_the_last_pass(self):
+        self.both_on()
+        self.off(RGB).update(state=A.RETRY, reason="no_reply", tries=1,
+                             attempted_at=at(1, 59, 10, next_day=True), next_try=at(2, 0, 10, next_day=True))
+        self.off(DIMMER).update(state=A.RETRY, reason="no_reply", tries=1,
+                                attempted_at=at(1, 59, 10, next_day=True), next_try=at(2, 0, 10, next_day=True))
+        hang = []
+
+        def hanging_then_down(ids):
+            if not hang:
+                hang.append(1)
+                self.elapsed += 7  # 01:59:40 -> 01:59:47, then fails
+                self.ha.down = True
+        self.ha.before_read.append(hanging_then_down)
+        out = self.tick(at(1, 59, 40, next_day=True))
+        self.assertEqual(out["occupancy"], "ha_down")
+        self.assertEqual(out["wake_at"], at(1, 59, 50, next_day=True))  # tried again, still before 02:00
+        self.ha.down = False
+        self.tick(out["wake_at"])
+        self.assertEqual(sorted(w[1] for w in self.ha.light_writes("turn_off")), sorted([DIMMER, RGB]))
+
+    def test_an_uncertain_off_isnt_sent_twice_in_one_tick(self):
+        self.both_on()
+        self.off(DIMMER).update(state=A.RETRY, reason="no_reply", tries=1,
+                                attempted_at=at(1, 59, 10, next_day=True), next_try=at(2, 0, 10, next_day=True))
+        self.ha.ignore.add(DIMMER)      # HA still shows it on...
+        self.ha.lose_reply.add(DIMMER)  # ...and the reply doesn't come back
+        # RGB's off comes due while the dimmer's write is out: it still gets its try.
+        self.off(RGB).update(due=at(1, 59, 47, next_day=True))
+        self.slow(3)
+        self.tick(at(1, 59, 45, next_day=True))
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
+        self.assertEqual(len(self.ha.light_writes("turn_off", RGB)), 1)
+        self.assertFalse(self.ha.is_on(RGB))
+
+    def test_fast_read_failures_back_off(self):
+        self.both_on()
+        self.ha.down = True  # every read fails at once; the dimmer's off is overdue from 19:30
+        waits = self.run_worker(at(19, 31), at(19, 41))
+        self.assertTrue(all(w >= worker.TICK_S for _, w in waits), waits[:5])
+        self.assertLessEqual(len(waits), 21)
+
+    def test_failed_reads_still_wake_for_the_last_pass(self):
+        self.both_on()
+        self.ha.down = True
+        out = self.tick(at(1, 59, 0, next_day=True))  # its retry would be 2:00:00: too late
+        self.assertEqual(out["wake_at"], at(1, 59, 45, next_day=True))
+        self.ha.down = False
+        self.tick(out["wake_at"])
+        self.assertEqual(sorted(w[1] for w in self.ha.light_writes("turn_off")), sorted([DIMMER, RGB]))
+
+
 class RefusedReadSpanningAStartTests(LightsCase):
     """A start whose light wasn't read before its time (the read came back refused
     after it) expires, even if a fallback read works or the light can be read

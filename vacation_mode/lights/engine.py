@@ -41,12 +41,17 @@ restart picks up where it left off without replaying a start:
   :data:`CONFIRM_LIMIT_S`, and checked again on the next tick if they don't show
   yet. Offs whose retry came due meanwhile go before the tick ends, so a slow
   confirmation never takes another light's last try before 02:00.
-* The tick also says when the worker must wake next (``wake_at``): the next off
-  retry, and a last pass :data:`FINAL_LEAD` before 02:00 while any off is still
-  owed, in which every one of them is tried whatever its retry time. That
-  schedule comes from the saved offs, not from how long a confirmation takes,
-  and a confirmation still waiting for its reply never holds up a write (the
-  next one is just skipped until it answers).
+* The tick also says when the worker must wake next (``wake_at``, counted from
+  when the tick ended): the next off retry, and a last pass :data:`FINAL_LEAD`
+  before 02:00 while any off is still owed, in which every one of them is tried
+  whatever its retry time. An off that hasn't had that pass yet when a tick ends
+  inside it gets it right away. That schedule comes from the saved offs, not
+  from how long a confirmation takes, and a confirmation still waiting for its
+  reply never holds up a write (the next one is just skipped until it answers).
+  A read that fails fast never turns an overdue retry into a busy loop: it waits
+  :data:`RETRY_AFTER` (in the last pass, :data:`FINAL_RETRY`).
+* A light gets at most one write per tick, even when the reply to its off
+  didn't come back.
 * A light shared by two slots: when the later slot reads it off and turns it
   on, the earlier slot's off is done. An off is never sent while a later slot
   has the light.
@@ -85,6 +90,8 @@ CONFIRM_LIMIT_S = 3.0
 # tick rhythm or a confirmation still outstanding; in it every off still owed is
 # tried, even one whose next retry would be after 02:00.
 FINAL_LEAD = timedelta(seconds=15)
+# In that last stretch, a batch read that failed is tried again this soon.
+FINAL_RETRY = timedelta(seconds=3)
 DEAD = house.DEAD
 
 A = PlanAction
@@ -95,6 +102,11 @@ elapsed = time.monotonic  # tests replace it to make a write take a while
 # batch read and read on their own, so one refused light can't fail everyone's read.
 # Kept in memory: after a restart the first refused batch finds them again.
 _unreadable = {}
+# Per night, in this process only (a restart costs at most one extra pass):
+# the offs that already had their last pass before 02:00, and when the night's
+# batch read last failed (cleared by the next one that works).
+_final_seen = {}
+_read_failed = {}
 
 
 def builtin_backend():
@@ -257,25 +269,41 @@ def tick(now=None):
 
     for night in NightPlan.objects.filter(finished=False).order_by("evening"):
         out["occupancy"] = _run_night(night, clock_now, tz is not None, over)
-    out["wake_at"] = wake_at(clock_now())
+    out["at"] = clock_now()  # when the tick ended: the worker's wait counts from here
+    out["wake_at"] = wake_at(out["at"])
     return out
 
 
 def wake_at(now):
-    """When the worker must run next, if sooner than its usual half minute: the
-    next off retry that comes due, and the last pass before 02:00 (:data:`FINAL_LEAD`)
-    while an off is still owed. None when nothing needs an early wake."""
+    """When the worker must run next, if sooner than its usual half minute.
+
+    * An off still owed that hasn't had its last pass (:data:`FINAL_LEAD` before
+      02:00): at the start of that pass, or right away (``now``) once it has begun,
+      even if this tick crossed into it after skipping that off. After a failed
+      read inside it: :data:`FINAL_RETRY` later, if still before 02:00.
+    * Before that, its next retry; but one already overdue whose night's read just
+      failed waits :data:`RETRY_AFTER` from that failure (never a busy loop), and
+      never past the start of the last pass.
+
+    None when nothing needs an early wake."""
     soon = []
     offs = A.objects.filter(kind=A.OFF, state__in=A.PENDING, pair__state=A.OWNED,
                             night__finished=False).select_related("night")
     for a in offs:
         cutoff = a.night.off_cutoff
-        if now >= cutoff:
+        if now >= cutoff or a.pk in _final_seen.get(a.night_id, ()):
             continue
         final = cutoff - FINAL_LEAD
+        failed = _read_failed.get(a.night_id)
         if now >= final:
-            continue  # the last pass ran (it tries every off still owed)
-        soon.append(min(max(a.due, a.next_try or a.due), final))
+            when = now if failed is None or failed < final else failed + FINAL_RETRY
+            if when < cutoff:
+                soon.append(when)
+            continue
+        when = max(a.due, a.next_try or a.due)
+        if failed is not None and when <= failed:
+            when = failed + RETRY_AFTER
+        soon.append(min(when, final))
     return min(soon) if soon else None
 
 
@@ -301,6 +329,11 @@ class _Tick:
         self.allowed_on = _Lazy(house.approved)
         self.allowed_off = _Lazy(lambda: house.allowed("turn_off"))
         self.sent = []  # offs sent this tick, confirmed once every write is out
+        self.written = set()  # lights written this tick (at most one write each)
+
+    def final(self):
+        """In the last pass before 02:00 (every off still owed is tried)."""
+        return self.now() >= self.night.off_cutoff - FINAL_LEAD
 
 
 def _run_night(night, clock_now, tz_ok, over=lambda: False):
@@ -326,6 +359,7 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
     except house.HADown as exc:
         # The time the failure was seen: a start that came due while the read
         # was hanging is missed too.
+        _read_failed[night.pk] = clock_now()
         _down(night, clock_now(), exc)
         return "ha_down"
     except PermissionDenied:
@@ -339,12 +373,15 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
         try:
             states = house.read(BASE_IDS)
         except house.HADown as exc:
+            _read_failed[night.pk] = clock_now()
             _down(night, clock_now(), exc)
             return "ha_down"
         except PermissionDenied as exc:
             log.warning("presence lighting: the hub refused reading the lodge mode: %s", exc)
+            _read_failed[night.pk] = clock_now()
             _miss(night, clock_now(), "read_denied")
             return "read_denied"
+    _read_failed.pop(night.pk, None)
     _see(night, states, now)
     t = _Tick(night, clock_now, tz_ok)
     # Offs first, none held back by the tick budget (each is read again right
@@ -383,9 +420,13 @@ def _one(t, a):
     a.refresh_from_db()
     if a.state not in A.PENDING:
         return
-    if a.kind == A.OFF and a.next_try is not None and a.next_try > t.now() \
-            and t.now() < t.night.off_cutoff - FINAL_LEAD:
-        return  # (in the last pass before 02:00 every off still owed is tried)
+    if a.kind == A.OFF:
+        final = t.final()
+        if final:
+            # Its last pass before 02:00 (whatever comes of it).
+            _final_seen.setdefault(t.night.pk, set()).add(a.pk)
+        if a.next_try is not None and a.next_try > t.now() and not final:
+            return  # (in the last pass every off still owed is tried)
     try:
         (_stop if a.kind == A.OFF else _start)(t, a)
     except Exception:  # noqa: BLE001 - settle it now, not at the next restart
@@ -526,6 +567,8 @@ def _finish_if_done(night, now):
         night.finished = True
         night.save(update_fields=["finished"])
         _unreadable.pop(night.pk, None)
+        _final_seen.pop(night.pk, None)
+        _read_failed.pop(night.pk, None)
 
 
 def _evening_begun(night, now):
@@ -745,13 +788,18 @@ def _stop(t, a):
         return _retry(a, now, "not_allowed")
     if now >= night.off_cutoff:
         return _give_up(a, now)
-    if a.reason == "not_confirmed" and a.attempted_at is not None:
+    if a.reason == "not_confirmed" and a.attempted_at is not None and not t.final():
         # Still on as it left it after its off: send it again a minute after the last one.
         again = a.attempted_at + RETRY_AFTER
         if now < again:
             return _retry(a, now, "no_change", after=again - now)
+    if a.entity_id in t.written:
+        # At most one write per light per tick, even one whose reply didn't come
+        # back (it may have happened): the next tick reads it and decides.
+        return None
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
     a.save(update_fields=["state", "attempted_at", "tries"])
+    t.written.add(a.entity_id)
     outcome, err = house.call("turn_off", a.entity_id)
     if outcome == "denied":
         a.tries -= 1  # nothing was sent

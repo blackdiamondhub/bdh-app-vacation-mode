@@ -65,11 +65,14 @@ def next_wait(out, now=None):
     confirmation still waiting for its reply never pushes this back."""
     from . import clock
 
-    when = (out or {}).get("wake_at")
+    out = out or {}
+    when = out.get("wake_at")
     if when is None:
         return TICK_S
-    secs = (when - (now or clock.now())).total_seconds()
-    return max(0.5, min(TICK_S, secs))
+    secs = (when - (now or out.get("at") or clock.now())).total_seconds()
+    # Due already (the last pass before 02:00 that hasn't happened): no sleep.
+    # The engine never asks for that over and over (failed reads back off).
+    return max(0.0, min(TICK_S, secs))
 
 
 def _recover():

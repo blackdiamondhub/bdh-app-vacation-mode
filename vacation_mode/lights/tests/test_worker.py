@@ -58,5 +58,10 @@ class NextWaitTests(SimpleTestCase):
     def test_never_later_than_usual(self):
         self.assertEqual(worker.next_wait({"wake_at": self.now + timedelta(minutes=5)}, self.now), worker.TICK_S)
 
-    def test_never_a_busy_loop(self):
-        self.assertEqual(worker.next_wait({"wake_at": self.now - timedelta(seconds=5)}, self.now), 0.5)
+    def test_due_already_means_no_sleep(self):
+        # Only the last pass before 02:00 is asked for "now" (failed reads back off).
+        self.assertEqual(worker.next_wait({"wake_at": self.now - timedelta(seconds=5)}, self.now), 0)
+
+    def test_counts_from_when_the_tick_ended(self):
+        out = {"at": self.now + timedelta(seconds=10), "wake_at": self.now + timedelta(seconds=17)}
+        self.assertEqual(worker.next_wait(out), 7)
