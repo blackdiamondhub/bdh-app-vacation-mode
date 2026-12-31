@@ -1,12 +1,14 @@
 """The evening lights' background threads: a tick about every half minute
-(well inside the one-minute response the design promises), and the last pass
-before 02:00 on its own thread and its own clock, so a tick that's still
-waiting for a read or busy with writes never holds up the last offs. Both
-survive broker and Home Assistant errors, backing off, and never block startup."""
+(well inside the one-minute response the design promises); the rounds of offs
+in the last minute before 02:00 on a thread of their own, so a tick that's
+still waiting for a read or busy with writes never holds them up; and a third
+that saves the rounds' replies, so a slow save never holds up a round. All
+survive broker and Home Assistant errors and never block startup."""
 import logging
 import os
 import sys
 import threading
+import time
 
 log = logging.getLogger(__name__)
 
@@ -14,12 +16,13 @@ TICK_S = 30
 BACKOFF_MAX_S = 300
 START_DELAY_S = 5
 
-# The last pass's thread looks again this soon after running it (or failing).
-FINAL_AGAIN_S = 1.0
+# The rounds' thread looks again this soon after a failure (the database).
+ROUND_RETRY_S = 0.5
 
 _start_lock = threading.Lock()
 _thread = None
 _final_thread = None
+_journal_thread = None
 _stop = threading.Event()
 
 
@@ -67,7 +70,7 @@ def run_once():
 
 def next_wait(out, now=None):
     """Seconds until the next tick: the usual half minute, or sooner when the
-    tick asked for it (an off retry coming due, the last pass before 02:00). A
+    tick asked for it (an off retry coming due). A
     confirmation still waiting for its reply never pushes this back."""
     from . import clock
 
@@ -76,43 +79,59 @@ def next_wait(out, now=None):
     if when is None:
         return TICK_S
     secs = (when - (now or out.get("at") or clock.now())).total_seconds()
-    # Due already (the last pass before 02:00 that hasn't happened): no sleep.
+    # Due already: no sleep.
     # The engine never asks for that over and over (failed reads back off).
     return max(0.0, min(TICK_S, secs))
 
 
 def final_once(now=None):
-    """Run the last pass before 02:00 if it's due, whatever a tick is doing.
-    Returns the seconds until the next look: when the next one is due (at most
-    the usual half minute, since a new off may come up)."""
+    """One round before 02:00 if it's in the last minute (:func:`engine.final_round`:
+    it doesn't wait for replies). Returns the seconds until the next look: the
+    next round, or the start of the next last minute (at most the usual half
+    minute)."""
     from django.db import close_old_connections
 
     from . import clock, engine
+    from ..models import NightPlan
 
     close_old_connections()
+    began = time.monotonic()
     try:
-        now = now or clock.now()
-        when = engine.final_at(now)
-        if when is None:
-            return TICK_S
-        if when > now:
-            return min(TICK_S, (when - now).total_seconds())
-        engine.final_pass(now)
-        return FINAL_AGAIN_S
+        clock_now = (lambda: now) if now else clock.now
+        now = clock_now()
+        cutoffs = list(NightPlan.objects.filter(off_cutoff__gt=now).values_list("off_cutoff", flat=True))
+        if any(c - engine.FINAL_LEAD <= now for c in cutoffs):
+            engine.final_round(clock_now)
+            return max(0.0, engine.FINAL_ROUND_S - (time.monotonic() - began))
+        starts = [(c - engine.FINAL_LEAD - now).total_seconds() for c in cutoffs]
+        return min([TICK_S] + starts)
     except Exception:  # noqa: BLE001 - log and look again shortly
-        log.exception("presence lighting: the last pass failed")
-        return FINAL_AGAIN_S
+        log.exception("presence lighting: a round before 02:00 failed")
+        return ROUND_RETRY_S
     finally:
         close_old_connections()
 
 
 def _final_loop():
-    # Soon after startup (a restart just before 02:00 still gets its last pass).
-    if _stop.wait(min(START_DELAY_S, FINAL_AGAIN_S)):
-        return
+    # No delay at startup: a restart in the last minute sends its round at once.
     while not _stop.is_set():
         _stop.wait(final_once())
 
+
+def _journal_loop():
+    """Saves the rounds' replies, apart from the rounds (a slow save never holds one up)."""
+    from django.db import close_old_connections
+
+    from . import engine
+
+    while not _stop.is_set():
+        try:
+            if engine.record_replies(block=True, timeout=1.0):
+                close_old_connections()
+        except Exception:  # noqa: BLE001 - log and go on
+            log.exception("presence lighting: saving a reply before 02:00 failed")
+            close_old_connections()
+            _stop.wait(ROUND_RETRY_S)
 
 def _recover():
     from django.db import close_old_connections
@@ -153,7 +172,7 @@ def _loop():
 
 def start():
     """Start the worker once per process (idempotent)."""
-    global _thread, _final_thread
+    global _thread, _final_thread, _journal_thread
     with _start_lock:
         if _thread is not None and _thread.is_alive():
             return False
@@ -164,12 +183,16 @@ def start():
             _final_thread = threading.Thread(target=_final_loop, name="lived-in-lights-final",
                                              daemon=True)
             _final_thread.start()
+        if _journal_thread is None or not _journal_thread.is_alive():
+            _journal_thread = threading.Thread(target=_journal_loop, name="lived-in-lights-journal",
+                                               daemon=True)
+            _journal_thread.start()
         return True
 
 
 def stop(timeout=5):
     _stop.set()
-    for t in (_thread, _final_thread):
+    for t in (_thread, _final_thread, _journal_thread):
         if t is not None:
             t.join(timeout)
 

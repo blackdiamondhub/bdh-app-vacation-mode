@@ -157,23 +157,6 @@ def matches_on(state, pct, was_dimmable):
     return isinstance(b, (int, float)) and abs(b - brightness_for(pct)) <= BRIGHTNESS_SLACK
 
 
-def near_on(state, pct, was_dimmable):
-    """``state`` could be what a start asking for ``pct`` left, as far as telling
-    a hand change goes (not confirming the start: that's :func:`matches_on`).
-    On, and the brightness within :data:`CHANGE_SLACK` of what was asked. A
-    light that is on with no brightness reported isn't evidence of a change
-    either. (Where a dimmer's own limits put it is judged against what was
-    first read back after the write: see ``engine._could_have_left``.)"""
-    if (state or {}).get("state") != "on":
-        return False
-    if pct is None or not was_dimmable:
-        return True
-    b = (state.get("attributes") or {}).get("brightness")
-    if not isinstance(b, (int, float)):
-        return True
-    return abs(b - brightness_for(pct)) <= CHANGE_SLACK
-
-
 def read_back(entity_id, check, reads=CONFIRM_READS, seen=None):
     """Re-read ``entity_id`` up to ``reads`` times until ``check(state)``.
     ``seen(state)`` is called with each reading as it comes in (the engine keeps

@@ -68,41 +68,48 @@ class NextWaitTests(SimpleTestCase):
 
 
 class FinalOnceTests(SimpleTestCase):
-    """The last pass before 02:00 has a thread of its own (it never waits for a tick)."""
-    now = datetime(2027, 1, 1, 9, 59, 45, tzinfo=timezone.utc)
+    """The rounds before 02:00 have a thread of their own (they never wait for a
+    tick or for a save), and a third thread saves their replies."""
+    now = datetime(2027, 1, 1, 9, 59, 30, tzinfo=timezone.utc)
 
-    def run_final(self, final_at, final_pass=None):
-        with mock.patch("vacation_mode.lights.engine.final_at", return_value=final_at), \
-                mock.patch("vacation_mode.lights.engine.final_pass", side_effect=final_pass) as fp, \
+    def run_final(self, cutoffs, final_round=None):
+        qs = mock.Mock()
+        qs.values_list.return_value = cutoffs
+        with mock.patch("vacation_mode.models.NightPlan.objects") as objects, \
+                mock.patch("vacation_mode.lights.engine.final_round", side_effect=final_round) as fr, \
                 mock.patch("django.db.close_old_connections"):
-            return worker.final_once(self.now), fp
+            objects.filter.return_value = qs
+            return worker.final_once(self.now), fr
 
-    def test_nothing_owed_looks_again_as_usual(self):
-        wait, fp = self.run_final(None)
+    def test_no_night_looks_again_as_usual(self):
+        wait, fr = self.run_final([])
         self.assertEqual(wait, worker.TICK_S)
-        fp.assert_not_called()
+        fr.assert_not_called()
 
-    def test_waits_until_it_is_due(self):
-        wait, fp = self.run_final(self.now + timedelta(seconds=12))
+    def test_waits_until_the_last_minute(self):
+        wait, fr = self.run_final([self.now + timedelta(seconds=72)])
         self.assertEqual(wait, 12)
-        fp.assert_not_called()
+        fr.assert_not_called()
 
-    def test_due_runs_it_and_looks_again_soon(self):
-        wait, fp = self.run_final(self.now - timedelta(seconds=1))
-        self.assertEqual(wait, worker.FINAL_AGAIN_S)
-        fp.assert_called_once_with(self.now)
+    def test_in_the_last_minute_a_round_goes_and_the_next_is_five_seconds_on(self):
+        wait, fr = self.run_final([self.now + timedelta(seconds=30)])
+        fr.assert_called_once()
+        self.assertEqual(fr.call_args.args[0](), self.now)
+        self.assertGreater(wait, worker.ROUND_RETRY_S)
+        self.assertLessEqual(wait, 5)
 
-    def test_a_failing_pass_is_logged_and_tried_again_soon(self):
+    def test_a_failing_round_is_logged_and_tried_again_soon(self):
         with self.assertLogs("vacation_mode.lights.worker"):
-            wait, fp = self.run_final(self.now, final_pass=RuntimeError("boom"))
-        self.assertEqual(wait, worker.FINAL_AGAIN_S)
+            wait, fr = self.run_final([self.now + timedelta(seconds=30)], final_round=RuntimeError("boom"))
+        self.assertEqual(wait, worker.ROUND_RETRY_S)
 
-    def test_start_runs_both_threads(self):
+    def test_start_runs_all_three_threads(self):
         import threading
-        ran = {"tick": threading.Event(), "final": threading.Event()}
+        ran = {k: threading.Event() for k in ("tick", "final", "journal")}
         with mock.patch.object(worker, "_loop", lambda: ran["tick"].set()), \
-                mock.patch.object(worker, "_final_loop", lambda: ran["final"].set()):
+                mock.patch.object(worker, "_final_loop", lambda: ran["final"].set()), \
+                mock.patch.object(worker, "_journal_loop", lambda: ran["journal"].set()):
             self.addCleanup(worker.stop)
             worker.start()
-            self.assertTrue(ran["tick"].wait(5))
-            self.assertTrue(ran["final"].wait(5))
+            for k, ev in ran.items():
+                self.assertTrue(ev.wait(5), k)

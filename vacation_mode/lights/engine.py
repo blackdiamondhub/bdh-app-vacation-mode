@@ -13,18 +13,18 @@ restart picks up where it left off without replaying a start:
   and checks the time again: a slow write or confirmation earlier in the tick
   never makes a later write act on what was true a minute ago. Due offs go
   before due starts.
-* The routine owns a light only once it read back what it asked for. It keeps
-  the first reading after its write that shows the light on (the fingerprint:
-  on, and the brightness if it set one), saved as it comes in and never
-  replaced by a later reading. Before turning a light off it reads it again.
-  Only values count (:func:`_could_have_left`): off when it should be on, or a
-  brightness clearly different (more than about 10 %) both from that first
-  reading and from what it asked for, means someone changed it, and it's left
-  alone for the rest of the evening. A start that never confirmed (no reply,
-  not as asked, cut short) still owes its off by the same rule (a light not
-  read on since is taken as it is), and the light being off doesn't settle it
-  (the start may still land): the off goes anyway, and once more in the last
-  pass before 02:00.
+* The routine owns a light only once it read back what it asked for. What it
+  left (the fingerprint: on, and the brightness if it set one) is the last
+  reading that shows it on within :data:`SETTLE_S` of its write (a dimmer
+  still ramping to its own limit settles there), or the first one after, for
+  a start not read on in that time. Before turning a light off it reads it
+  again. Only values count (:func:`_could_have_left`), and only from
+  :data:`SETTLE_S` after the write: off when it should be on, or a brightness
+  clearly different (more than about 10 %) from that reading, means someone
+  changed it, and it's left alone for the rest of the evening. A start that
+  never confirmed (no reply, not as asked, cut short) still owes its off by
+  the same rule (a light not read on since is taken as it is); the light
+  being off doesn't settle it before the off went once.
   Timestamps never count, so an HA restart doesn't take a light from it.
 * Starts happen only while the lodge is away (``input_select.bdl_occupancy``,
   with the away flag agreeing), with the mode service in use, the hub's time
@@ -49,23 +49,20 @@ restart picks up where it left off without replaying a start:
   yet. Offs whose retry came due meanwhile go before the tick ends, so a slow
   confirmation never takes another light's last try before 02:00.
 * The tick also says when the worker must wake next (``wake_at``, counted from
-  when the tick ended): the next off retry, and the start of the last pass
-  while any off is still owed. A read that fails fast never turns an overdue
-  retry into a busy loop: it waits :data:`RETRY_AFTER`.
-* The last pass (:func:`final_pass`) starts :data:`FINAL_LEAD` before 02:00 on
-  its own clock: the worker runs it in a thread of its own, so a tick still
-  waiting for a read or busy with its own writes never holds it up (a tick that
-  finds it due runs it too, unless it's already running). Every off still owed
-  goes at once, each light in its own thread, with no read first and before
-  anything is saved: only a light already let go of (changed by hand, the lodge
-  opened) is left out, and an extra off is fine. 02:00 is checked for each
-  light right before its write, and the call itself ends by 02:00 (and after
-  :data:`FINAL_IO_LIMIT_S`). An off counts as sent only when the hub says it
-  went: one refused, failed or not answered in time is sent again
-  (:data:`FINAL_AGAIN_S` later) until 02:00, and after 02:00 is unconfirmed
-  (blocked, if the hub refused it). Each light's result is saved once its own
-  write is back, so a slow save never holds up or cancels another's write.
-  Ticks inside the last pass send no offs of their own.
+  when the tick ended): the next off retry, never past the start of the last
+  minute. A read that fails fast never turns an overdue retry into a busy
+  loop: it waits :data:`RETRY_AFTER`.
+* The last minute before 02:00 (from :data:`FINAL_LEAD` before it) is rounds
+  (:func:`final_round`), run by the worker on a thread of its own: every
+  :data:`FINAL_ROUND_S` an off goes to every light it owes one
+  (:func:`owed_lights`: every light it turned on or tried to tonight, from
+  what's saved, but one let go of), all at once, with no read first. A round
+  never waits for an earlier one's replies or for a save: replies are saved
+  afterwards on another thread (:func:`record_replies`). Each call ends after
+  :data:`FINAL_IO_LIMIT_S` at most, and nothing new is sent at or after 02:00
+  (an off sent before it may land a moment after). A reply that it went, even
+  one back after 02:00, counts the light off; anything else is only logged,
+  and the next round sends it again. Ticks send no offs in that minute.
 * A light gets at most one write per tick, even when the reply to its off
   didn't come back. When one slot ends and a later one starts on the same light
   in the same tick (a retry of an earlier off included, worked out before any
@@ -111,19 +108,14 @@ BASE_IDS = frozenset({house.OCCUPANCY, house.AWAY_FLAG, house.SUN})
 # comes later is ignored, and the next tick reads the light again), so a slow
 # confirmation never uses up another light's last retry before 02:00.
 CONFIRM_LIMIT_S = 3.0
-# The last pass before 02:00 (final_pass) starts this long before it, whatever
-# the tick rhythm or a read still outstanding; in it every off still owed is
-# sent, even one whose next retry would be after 02:00.
-FINAL_LEAD = timedelta(seconds=15)
-# In the last pass each try of a light's off is a call that ends after this
-# long at most (and never after 02:00): one that hasn't answered by then wasn't
-# sent, as far as the routine knows.
+# The rounds before 02:00 (final_round) run from this long before it, every
+# FINAL_ROUND_S, each call ending after FINAL_IO_LIMIT_S at most.
+FINAL_LEAD = timedelta(seconds=60)
+FINAL_ROUND_S = 5.0
 FINAL_IO_LIMIT_S = 4.0
-# ...and an off that wasn't sent (refused, failed, no answer) is sent again
-# this long after its answer (or its time limit), until 02:00.
-FINAL_AGAIN_S = 1.0
-# How often the last pass looks for answers and for offs newly owed.
-FINAL_POLL_S = 0.2
+# A reading this soon after the routine's write is still the light settling
+# (a dimmer ramping to its own limit), never someone's change.
+SETTLE_S = 10
 DEAD = house.DEAD
 
 A = PlanAction
@@ -131,8 +123,9 @@ A = PlanAction
 # Starts whose off is owed: owned, or sent with an outcome not known (it may
 # have come on). The off of an uncertain one goes only if the light is as it asked.
 HOLDING = (A.OWNED, A.UNCONFIRMED)
-# Offs still owed: to be sent, or being sent by a tick.
-_OWED = A.PENDING + (A.ATTEMPTING,)
+# Starts that reached their light, or may have: their light is owed an off in
+# the rounds before 02:00 (unless let go of).
+TRIED = (A.ATTEMPTING, A.OWNED, A.UNCONFIRMED, A.DONE)
 
 elapsed = time.monotonic  # tests replace it to make a write take a while
 
@@ -140,13 +133,11 @@ elapsed = time.monotonic  # tests replace it to make a write take a while
 # batch read and read on their own, so one refused light can't fail everyone's read.
 # Kept in memory: after a restart the first refused batch finds them again.
 _unreadable = {}
-# Per night, in this process only: the offs the hub said were sent in the last
-# pass before 02:00 (also saved: their attempted_at is in it), and when the
-# night's batch read last failed (cleared by the next one that works).
-_final_seen = {}
+# Per night, in this process only: when the night's batch read last failed
+# (cleared by the next one that works).
 _read_failed = {}
-# One last pass at a time (the worker's own thread, or a tick that finds it due).
-_final_lock = threading.Lock()
+# Replies to the rounds' offs, saved by record_replies: (night pk, light, outcome, error, when).
+_replies = queue.Queue()
 
 
 def builtin_backend():
@@ -285,11 +276,6 @@ def tick(now=None):
     def clock_now():
         return start + timedelta(seconds=max(0.0, elapsed() - t0))
 
-    # The last pass before 02:00 first, if it's due and not running already:
-    # nothing saved before it (settling interrupted writes, the plan) holds up
-    # its offs. (It sends to offs left mid-write too.)
-    for night in NightPlan.objects.filter(finished=False).order_by("evening"):
-        _final_if_due(night, clock_now)
     n = recover("interrupted")
     if n:
         log.warning("presence lighting: %d write(s) were interrupted", n)
@@ -322,24 +308,18 @@ def wake_at(now):
 
     * An off still owed: its next retry; but one already overdue whose night's
       read just failed waits :data:`RETRY_AFTER` from that failure (never a busy
-      loop), and never past the start of the last pass (:data:`FINAL_LEAD`
-      before 02:00).
-    * Nothing once the last pass has begun: the worker's own thread runs it
-      (:func:`final_at`), retrying until 02:00, and a tick runs it too if it's
-      free, so the tick's wake never has to.
+      loop), and never past the start of the rounds (:data:`FINAL_LEAD` before
+      02:00), which the worker's own thread runs.
 
     None when nothing needs an early wake."""
     soon = []
     offs = A.objects.filter(kind=A.OFF, state__in=A.PENDING, pair__state__in=HOLDING,
                             night__finished=False).select_related("night")
     for a in offs:
-        cutoff = a.night.off_cutoff
-        if now >= cutoff or _final_sent(a.night, a):
-            continue
-        final = cutoff - FINAL_LEAD
-        failed = _read_failed.get(a.night_id)
+        final = a.night.off_cutoff - FINAL_LEAD
         if now >= final:
             continue
+        failed = _read_failed.get(a.night_id)
         when = max(a.due, a.next_try or a.due)
         if failed is not None and when <= failed:
             when = failed + RETRY_AFTER
@@ -373,7 +353,7 @@ class _Tick:
         self.handover = set()  # lights a later slot takes over this tick (its ON only)
 
     def final(self):
-        """In the last pass before 02:00 (every off still owed is tried)."""
+        """In the rounds before 02:00 (final_round sends every off owed)."""
         return self.now() >= self.night.off_cutoff - FINAL_LEAD
 
 
@@ -393,10 +373,6 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
         _finish_if_done(night, now)
         return night.occupancy or None
     lights = {a.entity_id for a in pending}
-    # The last pass before 02:00, if it's due and not running already (the
-    # worker's own thread runs it on time even while a tick is busy): every off
-    # still owed goes first, all at once, with no read before it.
-    _final_if_due(night, clock_now)
     refused = _unreadable.setdefault(night.pk, set())
     batch = lights - refused
     try:
@@ -428,14 +404,12 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
             return "read_denied"
     _read_failed.pop(night.pk, None)
     _see(night, states, now)
-    _observe_starts(night, states)
+    _observe_starts(night, states, clock_now())
     t = _Tick(night, clock_now, tz_ok)
     t.handover = _handovers(night, now)
-    # A read that took this tick into the last pass: that pass goes now.
-    _final_if_due(night, clock_now)
     # Offs first, none held back by the tick budget (each is read again right
-    # before it), so a slow call never pushes one past 02:00. (In the last pass
-    # the tick sends none: final_pass does.)
+    # before it), so a slow call never pushes one past 02:00. (In the rounds
+    # before 02:00 the tick sends none: final_round does.)
     _offs(t, now)
     for eid in sorted(refused & lights):
         asked = clock_now()
@@ -456,18 +430,12 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
             log.warning("presence lighting: a slow tick; the rest goes on the next one")
             break
         _one(t, a)
-    if t.final():
-        # Offs the last pass sent that didn't show off yet: confirmed with the rest.
-        t.sent += [a for a in _pending(night).filter(kind=A.OFF, reason="not_confirmed")
-                   if _final_sent(night, a)]
     _confirm_offs(night, t.sent, clock_now())
     # Offs whose retry came due while this tick was busy go now, not a tick later.
     first = [a.pk for a in t.sent]
     t.sent, t.handover = [], set()
     _offs(t, clock_now(), skip=set(first))
     _confirm_offs(night, t.sent, clock_now())
-    # A tick that ran into the last pass: it goes now if it hasn't yet.
-    _final_if_due(night, clock_now)
     _finish_if_done(night, clock_now())
     return night.occupancy
 
@@ -491,7 +459,7 @@ def _one(t, a):
         return
     if a.kind == A.OFF:
         if t.final():
-            return  # the last pass (final_pass) sends every off still owed
+            return  # the rounds before 02:00 (final_round) send every off owed
         if a.next_try is not None and a.next_try > t.now():
             return
         if a.entity_id in t.handover:
@@ -531,178 +499,96 @@ def _confirm_offs(night, sent, now):
             continue
         if (states.get(a.entity_id) or {}).get("state") == "off":
             on = A.objects.filter(pk=a.pair_id).first()
-            if on is not None and on.state == A.UNCONFIRMED and not _final_sent(night, a):
-                # Its start never confirmed and may still land: one more off
-                # in the last pass before 02:00 (see _stop).
-                _until_final(night, a, now)
-                continue
             if on is not None and on.state == A.OWNED:
                 _end(on, A.DONE, "")
-            _end(a, A.DONE, "", a.attempted_at)  # (an uncertain start stays unconfirmed)
+            # (A start that never confirmed stays unconfirmed: if it lands late,
+            # the rounds before 02:00 still send its light an off.)
+            _end(a, A.DONE, "", a.attempted_at)
 
 
-def _final_sent(night, a):
-    """The hub said ``a``'s off was sent in the last pass before 02:00 (only that
-    pass sends in it, and it saves ``attempted_at`` only then)."""
-    if a.pk in _final_seen.get(night.pk, ()):
-        return True
-    at = a.attempted_at
-    return at is not None and night.off_cutoff - FINAL_LEAD <= at < night.off_cutoff
+# --- the rounds before 02:00 ----------------------------------------------------------
+
+def owed_lights(night):
+    """The lights ``night`` owes an off before 02:00, from what's saved only (no
+    read, no reply): every light whose latest start tonight reached it or may
+    have (sent, cut short by a restart, not confirmed, or confirmed and already
+    turned off: an extra off is fine), but one let go of (changed by hand, or
+    the lodge opened: its start is released, and nothing at all while it's home)."""
+    if night.occupancy == "home":
+        return set()
+    latest = {}
+    # Only starts that reached the light, may have, or were let go of count: one
+    # that never wrote (skipped, expired, ...) says nothing about the light.
+    for a in night.actions.filter(kind=A.ON, state__in=TRIED + (A.RELEASED, A.RELINQUISHED)) \
+            .order_by("due", "id"):
+        latest[a.entity_id] = a
+    return {eid for eid, a in latest.items()
+            if a.state in TRIED and eid not in night.relinquished}
 
 
-def _until_final(night, a, now):
-    """An off that went out after a start that never confirmed, with the light
-    off: owed again in the last pass before 02:00, in case that start lands late."""
-    final = night.off_cutoff - FINAL_LEAD
-    return _retry(a, now, "until_final", after=max(timedelta(0), final - now))
+def _in_rounds(night, now):
+    return night.off_cutoff - FINAL_LEAD <= now < night.off_cutoff
 
 
-def final_at(now):
-    """When the last pass before 02:00 is due: the start of the earliest one
-    with an off still owed that the hub hasn't said was sent in it (at or before
-    ``now``: due now), or None. The worker's own thread runs it then
-    (:func:`final_pass`), whatever a tick is doing."""
-    soon = None
-    offs = A.objects.filter(kind=A.OFF, state__in=_OWED, pair__state__in=HOLDING,
-                            night__finished=False).select_related("night")
-    for a in offs:
-        if now >= a.night.off_cutoff or _final_sent(a.night, a):
+def final_round(clock_now=None):
+    """One round: an off to every light owed one, for every night in its last
+    minute before 02:00, all at once, each in its own thread. Nothing is read
+    or saved first, and it doesn't wait for the replies (they go on
+    :data:`_replies`, saved by :func:`record_replies`). The time is taken after
+    the lookup, and 02:00 is a fixed point in ``time.monotonic()``: no write
+    starts at or after it, and each call ends :data:`FINAL_IO_LIMIT_S` after the
+    round began at most. Returns the threads."""
+    clock_now = clock_now or clock.now
+    owed = [(night, owed_lights(night))
+            for night in NightPlan.objects.filter(off_cutoff__gt=clock_now() - FINAL_LEAD,
+                                                  off_cutoff__lte=clock_now() + FINAL_LEAD)]
+    now, mono = clock_now(), time.monotonic()
+    threads = []
+    for night, lights in owed:
+        if not _in_rounds(night, now):
             continue
-        when = a.night.off_cutoff - FINAL_LEAD
-        soon = when if soon is None else min(soon, when)
-    return soon
+        cutoff = mono + (night.off_cutoff - now).total_seconds()
+        deadline = min(mono + FINAL_IO_LIMIT_S, cutoff)
+        for eid in sorted(lights):
+            th = threading.Thread(target=_send_off, args=(night.pk, eid, cutoff, deadline, clock_now),
+                                  name="presence-lighting-round", daemon=True)
+            th.start()
+            threads.append(th)
+    return threads
 
 
-def final_pass(now=None):
-    """The last pass before 02:00 for every night it's due in. The worker runs
-    it in a thread of its own, so a tick still waiting for a read or busy with
-    its own writes never holds it up. False when one is running already."""
-    start, t0 = now or clock.now(), elapsed()
-
-    def clock_now():
-        return start + timedelta(seconds=max(0.0, elapsed() - t0))
-
-    if not _final_lock.acquire(blocking=False):
-        return False
+def _send_off(night_pk, eid, cutoff, deadline, clock_now):
+    if time.monotonic() >= cutoff:
+        return  # 02:00 came: nothing new goes
     try:
-        for night in NightPlan.objects.filter(finished=False).order_by("evening"):
-            if night.off_cutoff - FINAL_LEAD <= clock_now() < night.off_cutoff:
-                _final_night(night, clock_now)
-    finally:
-        _final_lock.release()
-    return True
+        outcome, err = house.call("turn_off", eid, deadline=deadline)
+    except Exception as exc:  # noqa: BLE001 - logged; the next round sends it again
+        outcome, err = "unknown", str(exc)
+    _replies.put((night_pk, eid, outcome, err, clock_now()))
 
 
-def _final_if_due(night, clock_now):
-    """A tick that finds the last pass due runs it, unless it's running already."""
-    if not night.off_cutoff - FINAL_LEAD <= clock_now() < night.off_cutoff:
-        return
-    if not _final_lock.acquire(blocking=False):
-        return
-    try:
-        _final_night(night, clock_now)
-    finally:
-        _final_lock.release()
-
-
-def _final_owed(night):
-    """Offs still owed that the hub hasn't said were sent in the last pass, by
-    light (their ids). Only a light let go of (changed by hand, the lodge opened)
-    isn't owed any more; one whose slot hasn't ended yet is owed by 02:00 too,
-    and one a tick is sending right now goes anyway (an extra off is fine)."""
-    by_light = {}
-    for a in night.actions.filter(kind=A.OFF, state__in=_OWED,
-                                  pair__state__in=HOLDING).order_by("due", "id"):
-        if not _final_sent(night, a):
-            by_light.setdefault(a.entity_id, []).append(a.pk)
-    return by_light
-
-
-def _final_night(night, clock_now):
-    """The last pass for ``night``. Every off still owed goes at once, each light
-    in its own thread, with no read first and nothing saved first. 02:00 is
-    checked for each light right before its write, and the call itself ends by
-    02:00 and after :data:`FINAL_IO_LIMIT_S`. Only an answer from the hub that it
-    was sent counts: a light refused, failed or not answered in time is sent
-    again :data:`FINAL_AGAIN_S` later, until 02:00. Each light's result is saved
-    once its own answer is back (:func:`_final_saved`), so no light's write waits
-    for a save or for another light. Then the sent ones are confirmed with one read."""
-    cutoff = night.off_cutoff
-    # Real time as well as the clock: the pass never outlasts 02:00.
-    until = time.monotonic() + max(0.0, (cutoff - clock_now()).total_seconds())
-
-    def left():
-        return min((cutoff - clock_now()).total_seconds(), until - time.monotonic())
-
-    answers = queue.Queue()
-
-    def send(eid):
-        room = left()
-        if room <= 0:
-            answers.put((eid, "late", "", None))  # 02:00 came: not sent
-            return
-        at = clock_now()
-        try:
-            outcome, err = house.call("turn_off", eid,
-                                      deadline=time.monotonic() + min(room, FINAL_IO_LIMIT_S))
-        except Exception as exc:  # noqa: BLE001 - not known to be sent: it goes again
-            outcome, err = "unknown", str(exc)
-        answers.put((eid, outcome, err, at))
-
-    busy, again, sent = {}, {}, []
+def record_replies(block=False, timeout=None):
+    """Save the rounds' replies. A reply that the off went (even one back after
+    02:00) counts the light off: its offs still open (owed, or given up at
+    02:00) are done, and a start it owned is done. Anything else is only logged.
+    ``block`` waits up to ``timeout`` for the first reply. Returns how many it saved."""
+    n = 0
     while True:
-        owed = _final_owed(night) if left() > 0 else {}
-        for eid, pks in owed.items():
-            if eid not in busy and again.get(eid, 0.0) <= time.monotonic():
-                busy[eid] = pks
-                threading.Thread(target=send, args=(eid,), name="presence-lighting-final-off",
-                                 daemon=True).start()
-        if not busy and not owed:
-            break
-        if time.monotonic() > until + FINAL_IO_LIMIT_S:
-            break  # a call past its own limit: not counted as sent
         try:
-            eid, outcome, err, at = answers.get(timeout=FINAL_POLL_S)
+            night_pk, eid, outcome, err, at = _replies.get(block=block and n == 0, timeout=timeout)
         except queue.Empty:
-            continue
-        pks = busy.pop(eid)
+            return n
+        n += 1
         if outcome != "ok":
-            again[eid] = time.monotonic() + FINAL_AGAIN_S
-        sent += _final_saved(night, pks, outcome, err, at, clock_now())
-    _confirm_offs(night, sent, clock_now())
-
-
-def _final_saved(night, pks, outcome, err, at, now):
-    """Save what a light's off in the last pass came to. Sent (the hub said so):
-    done in this pass, and confirmed with a read. Refused, failed or no answer in
-    time: not sent, so still owed (after 02:00 it's unconfirmed, or blocked if
-    refused). Offs settled meanwhile (let go of, seen off) are left as they are.
-    Returns the sent ones."""
-    if outcome == "late":
-        return []
-    seen = _final_seen.setdefault(night.pk, set())
-    done = []
-    for pk in pks:
-        if outcome == "ok":
-            seen.add(pk)  # (in memory first: nothing sends it again in this pass)
-        a = A.objects.filter(pk=pk).first()
-        if a is None or a.state not in _OWED:
+            log.warning("presence lighting: the off for %s before 02:00 didn't go (%s): %s",
+                        eid, outcome, err)
             continue
-        a.state, a.next_try = A.RETRY, now
-        fields = ["state", "reason", "next_try", "last_error"]
-        if outcome == "ok":
-            a.reason, a.last_error = "not_confirmed", ""
-            a.attempted_at, a.tries = at, a.tries + 1
-            fields += ["attempted_at", "tries"]
-            done.append(a)
-        elif outcome == "denied":
-            a.reason, a.last_error = "not_allowed", (err or "")[:200]
-        else:
-            a.reason, a.last_error = "no_reply", (err or "")[:200]
-            a.tries += 1  # (it may have gone out)
-            fields.append("tries")
-        a.save(update_fields=fields)
-    return done
+        offs = A.objects.filter(night_id=night_pk, kind=A.OFF, entity_id=eid,
+                                pair__state__in=(A.ATTEMPTING,) + HOLDING,
+                                state__in=A.PENDING + (A.ATTEMPTING, A.UNCONFIRMED, A.BLOCKED))
+        ons = list(offs.filter(pair__state=A.OWNED).values_list("pair_id", flat=True))
+        offs.update(state=A.DONE, reason="", done_at=at, next_try=None)
+        A.objects.filter(pk__in=ons, state=A.OWNED).update(state=A.DONE, reason="")
 
 
 _confirming = []  # a confirmation read still waiting for its reply (at most one)
@@ -777,10 +663,12 @@ def _down(night, now, exc):
 
 
 def _give_up(a, now):
-    """02:00: an off still owed is unconfirmed (blocked, if the hub refused it)."""
-    if a.reason == "not_allowed":
-        return _end(a, A.BLOCKED, "not_allowed", now)
-    return _end(a, A.UNCONFIRMED, "deadline", now)
+    """02:00: an off still owed is unconfirmed (blocked, if the hub refused it).
+    Only if it's still owed: a reply from the rounds saved meanwhile wins."""
+    state, reason = (A.BLOCKED, "not_allowed") if a.reason == "not_allowed" else (A.UNCONFIRMED, "deadline")
+    if A.objects.filter(pk=a.pk, state__in=A.PENDING + (A.ATTEMPTING,)).update(
+            state=state, reason=reason, done_at=now):
+        a.state, a.reason, a.done_at = state, reason, now
 
 
 def _expire(night, now):
@@ -805,7 +693,6 @@ def _finish_if_done(night, now):
         night.finished = True
         night.save(update_fields=["finished"])
         _unreadable.pop(night.pk, None)
-        _final_seen.pop(night.pk, None)
         _read_failed.pop(night.pk, None)
 
 
@@ -920,13 +807,13 @@ def _start(t, a):
         # An earlier slot still has this light on (its off hasn't gone, or didn't
         # take effect): one write, this slot's ON, unless someone changed it.
         p_on, p_off = prev
-        if st.get("state") != "off" and _uncertain_explains(night, p_on, st, before=a.due):
+        if st.get("state") != "off" and _uncertain_explains(night, p_on, st, t.now(), before=a.due):
             # A start in between was cut short (a restart part way through a
             # handover) and may have left it like this: the earlier slot still
             # owes its off (it goes in this tick's second sweep), and this slot
             # doesn't take on a light it can't account for.
             return no(A.LEFT_ALONE, "already_on")
-        if st.get("state") == "off" or not _could_have_left(p_on, st):
+        if st.get("state") == "off" or not _could_have_left(p_on, st, t.now()):
             _relinquish(night, p_on, p_off, t.now())
             return no(A.LEFT_ALONE, "changed")
     elif st.get("state") != "off":
@@ -958,15 +845,8 @@ def _start(t, a):
         a.save(update_fields=["last_error"])
         return _end(a, A.UNCONFIRMED, "no_reply")
 
-    def first_on(st):
-        # The first reading after the write that shows it on is what this start
-        # left (a dimmer's own minimum or maximum included), saved as it comes in
-        # and never replaced by a later one, so a restart part way through keeps it.
-        if a.fingerprint is None and st.get("state") == "on":
-            a.fingerprint = house.fingerprint(st, set_brightness=bool(data))
-            a.save(update_fields=["fingerprint"])
-
-    back = house.read_back(a.entity_id, lambda s: house.matches_on(s, a.pct, dim), seen=first_on)
+    back = house.read_back(a.entity_id, lambda s: house.matches_on(s, a.pct, dim),
+                           seen=lambda s: _note(a, s, t.now()))
     if back is None or not house.matches_on(back, a.pct, dim):
         return _end(a, A.UNCONFIRMED, "not_confirmed")
     a.state, a.reason, a.done_at = A.OWNED, "", t.now()
@@ -1004,45 +884,59 @@ def _taken_by_later(night, on):
     return later.filter(state=A.OWNED).first() or later.order_by("-due").first()
 
 
-def _uncertain_explains(night, on, st, before=None):
+def _uncertain_explains(night, on, st, now, before=None):
     """A later start on ``on``'s light whose outcome isn't known (no reply, not
     confirmed, cut short by a restart) could have left the light as ``st`` is."""
     later = night.actions.filter(kind=A.ON, entity_id=on.entity_id, due__gt=on.due,
                                  state__in=(A.ATTEMPTING, A.UNCONFIRMED))
     if before is not None:
         later = later.filter(due__lt=before)
-    return any(_could_have_left(b, st) for b in later)
+    return any(_could_have_left(b, st, now) for b in later)
 
 
-def _could_have_left(b, st):
-    """Start ``b`` could have left its light as ``st``: on, and as first read
-    on after its write (whatever level a dimmer's own minimum or maximum held
-    it at; a later reading never replaces it), or about as it asked (a dimmer
-    still on its way up when first read). Anything else is someone's change.
-    Not read on since its write (an unconfirmed start): this reading is the
-    first, so it could."""
+def _settling(b, now):
+    """Within :data:`SETTLE_S` of start ``b``'s write: the light may still be getting there."""
+    return b.attempted_at is not None and now - b.attempted_at < timedelta(seconds=SETTLE_S)
+
+
+def _could_have_left(b, st, now):
+    """Start ``b`` could have left its light as ``st`` (seen at ``now``): still
+    within :data:`SETTLE_S` of its write, or on and as it settled (the last
+    reading in that time, whatever level a dimmer's own limits held it at; see
+    :func:`_note`). Anything else is someone's change. Not read on since its
+    write (an unconfirmed start): this reading is what it left, so it could."""
+    if _settling(b, now):
+        return True
     if (st or {}).get("state") != "on":
         return False
-    if not b.fingerprint:
+    fp = b.fingerprint
+    if not fp:
         return True
-    return not house.changed(b.fingerprint, st) or house.near_on(st, b.pct, house.dimmable(st))
+    levels = [fp.get("brightness")] + list(fp.get("seen") or ())
+    return any(not house.changed({**fp, "brightness": level}, st) for level in levels)
 
 
-def _first_seen(b, st):
-    """Keep the first reading of an unconfirmed start's light that shows it on,
-    as what that start left (a later change from it is someone's)."""
-    if b.fingerprint or (st or {}).get("state") != "on":
+def _note(b, st, now):
+    """A reading of start ``b``'s light: if it's on, it's what ``b`` left while
+    the light is settling (the last such reading wins; the other levels it
+    showed meanwhile are kept as ``seen``), or the first one after."""
+    old = b.fingerprint
+    if (st or {}).get("state") != "on" or (old and not _settling(b, now)):
         return
-    b.fingerprint = house.fingerprint(st, set_brightness=bool(b.pct) and house.dimmable(st))
-    b.save(update_fields=["fingerprint"])
+    fp = house.fingerprint(st, set_brightness=bool(b.pct) and house.dimmable(st))
+    seen = set((old or {}).get("seen") or ()) | {(old or {}).get("brightness")}
+    seen -= {None, fp.get("brightness")}
+    if seen and "brightness" in fp:
+        fp["seen"] = sorted(seen)
+    if fp != old:
+        b.fingerprint = fp
+        b.save(update_fields=["fingerprint"])
 
 
-def _observe_starts(night, states):
-    """The tick's read: note what each unconfirmed start's light first shows on."""
-    for b in night.actions.filter(kind=A.ON, state=A.UNCONFIRMED, fingerprint__isnull=True,
-                                  entity_id__in=list(states)):
-        _first_seen(b, states.get(b.entity_id))
-
+def _observe_starts(night, states, now):
+    """The tick's read: note what each unconfirmed start's light shows."""
+    for b in night.actions.filter(kind=A.ON, state=A.UNCONFIRMED, entity_id__in=list(states)):
+        _note(b, states.get(b.entity_id), now)
 
 def _relinquish(night, on, off, now):
     night.relinquished[on.entity_id] = {"at": now.isoformat(), "slot": on.slot}
@@ -1092,18 +986,13 @@ def _stop(t, a):
         return _retry(a, now, "unreadable")
     uncertain = on.state == A.UNCONFIRMED
     is_off = st.get("state") == "off"
-    if is_off and a.tries and not uncertain:
+    if is_off and a.tries:
         # Its own off went out before (a restart or a slow reply): confirmed off.
-        _end(on, A.DONE, "")
+        # (A start that never confirmed stays unconfirmed: if it lands late, the
+        # rounds before 02:00 still send its light an off.)
+        if not uncertain:
+            _end(on, A.DONE, "")
         return _end(a, A.DONE, "already_off", now)
-    if is_off and uncertain:
-        # The start it follows never confirmed: it may still land after this
-        # read, so off doesn't settle it. The off goes anyway, once now and once
-        # more in the last pass before 02:00; only off after that one is done.
-        if _final_sent(night, a):
-            return _end(a, A.DONE, "already_off", now)
-        if a.tries and not t.final():
-            return _until_final(night, a, now)
     on.refresh_from_db()
     if on.state not in HOLDING:
         return _end(a, A.NOT_NEEDED, "")
@@ -1114,16 +1003,15 @@ def _stop(t, a):
         _end(on, A.DONE, "")
         return _end(a, A.DONE, "", a.attempted_at or now)
     if uncertain:
-        # Its start never confirmed: the light is as first read on after that
-        # start (whatever level a dimmer's own limits held it at), about as it
-        # asked, or as a later uncertain start could have left it, so the off
-        # goes; a clear change from that is someone's, and it's let go.
-        # (Off: the off goes anyway, see above.)
-        _first_seen(on, st)
-        explained = is_off or _could_have_left(on, st) or _uncertain_explains(night, on, st)
+        # Its start never confirmed: the light is as that start left it (see
+        # _could_have_left), or as a later uncertain start could have, so the
+        # off goes; a clear change from that is someone's, and it's let go.
+        # Off: that start may still land, so the off goes once anyway.
+        _note(on, st, now)
+        explained = is_off or _could_have_left(on, st, now) or _uncertain_explains(night, on, st, now)
         if not explained:
             return _relinquish(night, on, a, now)
-    elif not _could_have_left(on, st) and not _uncertain_explains(night, on, st):
+    elif not _could_have_left(on, st, now) and not _uncertain_explains(night, on, st, now):
         # Not as this slot left it, nor as any later start whose outcome isn't
         # known (a restart part way through a handover) could have left it:
         # someone's change, and it's let go. Otherwise the off is still owed.
@@ -1142,28 +1030,16 @@ def _stop(t, a):
         # At most one write per light per tick, even one whose reply didn't come
         # back (it may have happened): the next tick reads it and decides.
         return None
-    if t.final():
-        return None  # the last pass sends it (no tick sends an off in it)
-    was = (a.state, a.attempted_at, a.tries)
+    was = (a.attempted_at, a.tries)
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
     a.save(update_fields=["state", "attempted_at", "tries"])
-    # The time it's sent, taken after the journal save, right at the call.
-    sent_at = t.now()
-    if sent_at >= night.off_cutoff - FINAL_LEAD:
-        # The save took it into the last pass, which sends it (or past 02:00,
-        # when nothing is sent): nothing went out here.
-        a.refresh_from_db()
-        if a.state == A.ATTEMPTING:
-            a.state, a.attempted_at, a.tries = was
-            a.save(update_fields=["state", "attempted_at", "tries"])
-        if sent_at >= night.off_cutoff and a.state in A.PENDING:
-            return _give_up(a, sent_at)
-        return None
+    if t.now() >= night.off_cutoff:
+        return _give_up(a, t.now())  # the save took it past 02:00: nothing new goes
     t.written.add(a.entity_id)
     outcome, err = house.call("turn_off", a.entity_id)
     if outcome == "denied":
         t.written.discard(a.entity_id)  # nothing was sent
-        a.attempted_at, a.tries = was[1], was[2]
+        a.attempted_at, a.tries = was
         a.save(update_fields=["attempted_at", "tries"])
         return _retry(a, t.now(), "not_allowed", err)
     if outcome != "ok":

@@ -3,6 +3,7 @@ Assistant behind it built from states recorded at Sun Peaks (fixtures/sp_states.
 import copy
 import itertools
 import json
+import queue
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -225,7 +226,7 @@ class LightsSetup:
             self.ha.light(eid)
         self._patch("vacation_mode.lights.house.sleep", lambda s: None)
         self._patch("vacation_mode.lights.engine._unreadable", {})
-        self._patch("vacation_mode.lights.engine._final_seen", {})
+        self._patch("vacation_mode.lights.engine._replies", queue.Queue())
         self._patch("vacation_mode.lights.engine._read_failed", {})
         # Time inside a tick: tests move it on (a slow write) with self.slow(seconds).
         self.elapsed = 0.0
@@ -274,6 +275,16 @@ class LightsSetup:
     def tick(self, at):
         from .. import engine
         return engine.tick(now=at)
+
+    def round(self, at):
+        """One round of offs before 02:00 at `at` (the worker's own thread):
+        every call back, then the replies saved (the journal thread)."""
+        from .. import engine
+        threads = engine.final_round(lambda: at)
+        for th in threads:
+            th.join(10)
+        engine.record_replies()
+        return threads
 
     def ticks(self, start, end, step=timedelta(seconds=30)):
         t = start
