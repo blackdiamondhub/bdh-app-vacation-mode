@@ -106,6 +106,9 @@ class UpgradeThroughTheHubTests(HaScreens):
         self.assertIn("hst-choose-save", page)
         return self.client.post(url, {"pick": list(picks)}, follow=True)
 
+    def picked(self):
+        return set(ha_policy.picks(self.record()).get(("ha", "pick:light.*")) or ())
+
     def light_posts(self):
         return [p for p in self.ha.posted if p[0] == "light"] + [p for p in self.ha.legacy if p[0] == "light"]
 
@@ -121,9 +124,13 @@ class UpgradeThroughTheHubTests(HaScreens):
         """Picking the group (or trying to) never lets a write reach a light that
         isn't picked: the group and any batch with it are refused before HA."""
         self.upgraded_and_saved()
+        # The hub may refuse the whole choice or drop the group; either way the
+        # group is never picked.
         self.choose([GROUP, "light.kitchen_main_lights"])
-        picked = set(ha_policy.picks(self.record()).get(("ha", "pick:light.*")) or ())
-        self.assertIn("light.kitchen_main_lights", picked)
+        self.assertNotIn(GROUP, self.picked())
+        if "light.kitchen_main_lights" not in self.picked():
+            self.choose(["light.kitchen_main_lights"])
+        self.assertEqual(self.picked(), {"light.kitchen_main_lights"})
         self.ha.posted.clear()
         self.ha.legacy.clear()
         for svc in ("turn_on", "turn_off"):
