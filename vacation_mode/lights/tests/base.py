@@ -3,7 +3,6 @@ Assistant behind it built from states recorded at Sun Peaks (fixtures/sp_states.
 import copy
 import itertools
 import json
-import queue
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -15,7 +14,7 @@ from django.test import TestCase
 
 from vacation_mode.plugin import spec
 
-from .. import clock, house
+from .. import clock, engine, house
 
 LODGE = ZoneInfo("America/Vancouver")
 UTC = clock.UTC
@@ -226,7 +225,7 @@ class LightsSetup:
             self.ha.light(eid)
         self._patch("vacation_mode.lights.house.sleep", lambda s: None)
         self._patch("vacation_mode.lights.engine._unreadable", {})
-        self._patch("vacation_mode.lights.engine._replies", queue.Queue())
+        self._patch("vacation_mode.lights.engine._replies", engine._Latest())
         self._patch("vacation_mode.lights.engine._read_failed", {})
         # Time inside a tick: tests move it on (a slow write) with self.slow(seconds).
         self.elapsed = 0.0

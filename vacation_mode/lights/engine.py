@@ -139,8 +139,46 @@ _unreadable = {}
 # Per night, in this process only: when the night's batch read last failed
 # (cleared by the next one that works).
 _read_failed = {}
-# Replies to the rounds' offs, saved by record_replies: (night pk, light, outcome, error, when).
-_replies = queue.Queue()
+
+
+class _Latest:
+    """The rounds' successes not saved yet, (night pk, light, outcome, error,
+    when): the latest per night and light (a newer one replaces it), and only
+    the newest night's (a newer night in its rounds means an older night's
+    ended a day ago: it's finalized). So it never holds more than one per
+    light, however long saving fails. ``put`` never blocks."""
+
+    def __init__(self):
+        self._items = {}
+        self._cv = threading.Condition()
+
+    def put(self, item):
+        night_pk, eid, at = item[0], item[1], item[-1]
+        with self._cv:
+            if any(k[0] > night_pk for k in self._items):
+                return  # an older night's: finalized
+            for k in [k for k in self._items if k[0] < night_pk]:
+                del self._items[k]
+            old = self._items.get((night_pk, eid))
+            if old is None or old[-1] <= at:
+                self._items[(night_pk, eid)] = item
+            self._cv.notify()
+
+    def get(self, block=True, timeout=None):
+        with self._cv:
+            if block and not self._items:
+                self._cv.wait(timeout)
+            if not self._items:
+                raise queue.Empty
+            return self._items.pop(next(iter(self._items)))
+
+    def qsize(self):
+        with self._cv:
+            return len(self._items)
+
+
+# Successes of the rounds' offs, saved by record_replies.
+_replies = _Latest()
 
 
 def builtin_backend():
@@ -385,6 +423,7 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
     lights = {a.entity_id for a in pending}
     refused = _unreadable.setdefault(night.pk, set())
     batch = lights - refused
+    asked = clock_now()  # when the read started: what a settled reading is judged by
     try:
         states = house.read(set(BASE_IDS) | batch)
     except house.HADown as exc:
@@ -414,7 +453,7 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
             return "read_denied"
     _read_failed.pop(night.pk, None)
     _see(night, states, now)
-    _observe_starts(night, states, clock_now())
+    _observe_starts(night, states, asked)
     t = _Tick(night, clock_now, tz_ok)
     t.handover = _handovers(night, now)
     # Offs first, none held back by the tick budget (each is read again right
@@ -575,16 +614,20 @@ def _send_off(night_pk, eid, cutoff, deadline, clock_now):
         outcome, err = house.call("turn_off", eid, deadline=deadline)
     except Exception as exc:  # noqa: BLE001 - logged; the next round sends it again
         outcome, err = "unknown", str(exc)
+    if outcome != "ok":
+        log.warning("presence lighting: the off for %s before 02:00 didn't go (%s): %s",
+                    eid, outcome, err)
+        return
     _replies.put((night_pk, eid, outcome, err, clock_now()))
 
 
 def record_replies(block=False, timeout=None):
-    """Save the rounds' replies. A reply that the off went (even one back after
-    02:00) counts the light off: its offs still open (owed, or given up at
-    02:00) are done, and a start it owned is done. Anything else is only logged.
-    A save that fails puts the reply back on the queue (it's never dropped) and
-    raises; the caller tries again later. ``block`` waits up to ``timeout`` for
-    the first reply. Returns how many it saved."""
+    """Save the rounds' successes (:data:`_replies`). A reply that the off went
+    (even one back after 02:00) counts the light off: its offs still open
+    (owed, or given up at 02:00) are done, and a start it owned is done. A save
+    that fails puts it back (unless a newer one for that light came meanwhile;
+    see :class:`_Latest`) and raises; the caller tries again later. ``block``
+    waits up to ``timeout`` for the first one. Returns how many it saved."""
     n = 0
     while True:
         try:
@@ -592,10 +635,6 @@ def record_replies(block=False, timeout=None):
         except queue.Empty:
             return n
         n += 1
-        if outcome != "ok":
-            log.warning("presence lighting: the off for %s before 02:00 didn't go (%s): %s",
-                        eid, outcome, err)
-            continue
         try:
             with transaction.atomic():
                 offs = A.objects.filter(night_id=night_pk, kind=A.OFF, entity_id=eid,
@@ -926,21 +965,24 @@ def _could_have_left(b, st, now):
     return (st or {}).get("state") == "on" and not house.changed(b.fingerprint, st)
 
 
-def _note(b, st, now):
-    """A reading of start ``b``'s light: the first one that shows it on at
-    least :data:`SETTLE_S` after its write is what ``b`` left (saved; never
-    replaced)."""
-    if b.fingerprint or _settling(b, now) or (st or {}).get("state") != "on":
+def _note(b, st, asked):
+    """A reading of start ``b``'s light, its read started at ``asked``: the
+    first one that shows it on whose read started at least :data:`SETTLE_S`
+    after the write is what ``b`` left (saved; never replaced). When the reply
+    came back doesn't count: a read sent before then may carry a level from
+    while the light was still settling."""
+    if b.fingerprint or _settling(b, asked) or (st or {}).get("state") != "on":
         return
     b.fingerprint = house.fingerprint(st, set_brightness=bool(b.pct) and house.dimmable(st))
     b.save(update_fields=["fingerprint"])
 
 
-def _observe_starts(night, states, now):
-    """The tick's read: the settled reading of each start that still needs one."""
+def _observe_starts(night, states, asked):
+    """The tick's read (started at ``asked``): the settled reading of each start
+    that still needs one."""
     for b in night.actions.filter(kind=A.ON, state__in=HOLDING, fingerprint__isnull=True,
                                   entity_id__in=list(states)):
-        _note(b, states.get(b.entity_id), now)
+        _note(b, states.get(b.entity_id), asked)
 
 def _relinquish(night, on, off, now):
     night.relinquished[on.entity_id] = {"at": now.isoformat(), "slot": on.slot}
@@ -967,6 +1009,7 @@ def _stop(t, a):
     if t.now() >= night.off_cutoff:
         return _give_up(a, t.now())
     ok = t.allowed_off()
+    asked = t.now()  # when the read started (see _note)
     try:
         occ, states = _look(t, a)
     except house.HADown as exc:
@@ -988,7 +1031,7 @@ def _stop(t, a):
     if st is None or st.get("state") in DEAD:
         # Can't see it: keep ownership and look again shortly (until 02:00).
         return _retry(a, now, "unreadable")
-    _note(on, st, now)  # its settled reading, if this is it
+    _note(on, st, asked)  # its settled reading, if this is it
     uncertain = on.state == A.UNCONFIRMED
     is_off = st.get("state") == "off"
     if is_off and a.tries:

@@ -1,5 +1,6 @@
 """The evening lights engine against the app's real manifest on a FakeBroker and
 a fake Home Assistant shaped like Sun Peaks'."""
+import queue
 import time
 from datetime import timedelta
 from unittest import TestCase, mock
@@ -2098,8 +2099,7 @@ class FinalRoundTests(LightsCase):
         for th in engine.final_round(lambda: at(1, 59, 0, next_day=True)):
             th.join(engine.FINAL_IO_LIMIT_S + 3)
         self.assertLess(time.monotonic() - started, engine.FINAL_IO_LIMIT_S + 1.5)
-        with self.assertLogs("vacation_mode.lights.engine", "WARNING"):
-            engine.record_replies()
+        self.assertEqual(engine.record_replies(), 0)
         self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RETRY)  # not counted
 
     def test_c_nothing_new_at_or_after_2am(self):
@@ -2116,13 +2116,13 @@ class FinalRoundTests(LightsCase):
     def test_d_a_reply_that_it_went_shows_the_light_off_else_it_cant_confirm(self):
         self.owe(DIMMER, RGB)
         self.ha.down = True  # RGB's never goes
-        for th in engine.final_round(lambda: at(1, 59, 55, next_day=True)):
-            th.join(5)
+        with self.assertLogs("vacation_mode.lights.engine", "WARNING"):
+            for th in engine.final_round(lambda: at(1, 59, 55, next_day=True)):
+                th.join(5)
         self.ha.down = False
         self.actions(kind=A.OFF, entity_id=DIMMER).update(state=A.UNCONFIRMED, reason="deadline")
         engine._replies.put((NightPlan.objects.get().pk, DIMMER, "ok", "", at(2, 0, 2, next_day=True)))
-        with self.assertLogs("vacation_mode.lights.engine", "WARNING"):
-            engine.record_replies()
+        engine.record_replies()
         self.tick(at(2, 0, 30, next_day=True))
         self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)  # back after 02:00, still counts
         self.assertEqual(self.action("s1", A.OFF, RGB).state, A.UNCONFIRMED)
@@ -2187,6 +2187,68 @@ class FinalRoundTests(LightsCase):
         self.assertEqual(self.offs(), [DIMMER])
         self.assertFalse(self.ha.is_on(DIMMER))
         self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+
+    def test_a_reading_asked_for_before_60_s_is_never_the_baseline(self):
+        # The reviewer's probe: the tick's read starts 59 s after the write and
+        # carries 55 (still settling); it comes back at 61 s, by when the
+        # dimmer has settled at its minimum of 100. 55 isn't the baseline.
+        self.ha.min_level[DIMMER] = 100
+        self.enable(one_slot(pct=10))
+        self.tick(at(19, 0))
+        b = self.action("s1", A.ON, DIMMER)
+        self.assertIsNone(b.fingerprint)
+        slow = []
+
+        def snapshot(ids):
+            if DIMMER in ids and not slow:
+                slow.append(1)
+                self.ha.states[DIMMER]["attributes"]["brightness"] = 55
+                self.elapsed += 2  # comes back at +61 s
+
+        def settled(ids):
+            if DIMMER in ids and slow and self.ha.states[DIMMER]["state"] == "on":
+                self.ha.states[DIMMER]["attributes"]["brightness"] = 100
+        self.ha.before_read.append(settled)
+        self.ha.before_read.append(snapshot)
+        self.tick(b.attempted_at + timedelta(seconds=59))
+        self.assertTrue(slow)
+        self.assertIsNone(self.action("s1", A.ON, DIMMER).fingerprint)
+        self.ticks(at(19, 1, 30), at(19, 31))
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 100})
+        self.assertEqual(self.offs(), [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+
+    def test_a_failing_journal_keeps_one_reply_per_light_across_nights(self):
+        # The reviewer's probe: saving fails for nights on end while the rounds
+        # keep going; what's waiting never grows past one per light, the
+        # latest, and only the newest night's.
+        from django.db import OperationalError
+        from django.db.models import QuerySet
+        night = self.owe(DIMMER, RGB)
+
+        def fail(qs, **kw):
+            raise OperationalError("database is locked")
+        sizes = []
+        with mock.patch.object(QuerySet, "update", fail):
+            for pk in (night.pk, night.pk + 1, night.pk + 2):  # three nights
+                for i in range(12):  # a minute of rounds
+                    when = at(1, 59, 5 * i, next_day=True)
+                    for eid in (DIMMER, RGB):
+                        engine._send_off(pk, eid, time.monotonic() + 60, time.monotonic() + 4, lambda: when)
+                    with self.assertRaises(OperationalError):
+                        engine.record_replies()
+                    sizes.append(engine._replies.qsize())
+        self.assertLessEqual(max(sizes), 2)
+        self.assertEqual(len(self.offs()), 3 * 12 * 2)  # every off still went
+        left = []
+        while True:
+            try:
+                left.append(engine._replies.get(block=False))
+            except queue.Empty:
+                break
+        self.assertEqual(sorted((r[0], r[1], r[4]) for r in left),
+                         [(night.pk + 2, e, at(1, 59, 55, next_day=True)) for e in sorted((DIMMER, RGB))])
 
     def test_the_settled_reading_carries_on_after_a_restart(self):
         # Nothing read 60 s on before a restart: the next tick after it takes it.
