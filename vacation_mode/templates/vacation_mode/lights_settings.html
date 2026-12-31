@@ -18,7 +18,7 @@
     {% if page.builtin %}
     <div class="hst-note bad" id="li-builtin">Presence lighting can’t run on this hub. It needs the lodge’s mode service (AppDaemon)
         to know when the lodge is away, and this hub uses Vacation Mode’s built-in steps. You can still edit the plan.
-        The mode service is set with “bdl_modes URL” on the <a target="_top" href="{{ page.hub_manage }}">app’s Manage page</a>.</div>
+        The mode service is set with “bdl_modes URL” on the <a class="lk" target="_top" href="{{ page.hub_manage }}">app’s Manage page</a>.</div>
     {% endif %}
     {% if page.plan_problems %}
     <div class="hst-note bad">The plan has {{ page.plan_problems }} problem{{ page.plan_problems|pluralize }}, so no lights turn on until

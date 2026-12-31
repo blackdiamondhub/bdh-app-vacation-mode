@@ -5,8 +5,8 @@ from datetime import timedelta
 
 from vacation_mode.models import LightsConfig, NightPlan, PlanAction as A
 
-from .. import clock, plan, ui
-from .base import DEFAULT_LIGHTS, DIMMER, ONOFF, WINTER, LightsCase, local, one_slot
+from .. import clock, engine, plan, status, ui
+from .base import DEFAULT_LIGHTS, DIMMER, ONOFF, RGB, WINTER, LightsCase, local, one_slot
 
 
 def at(hh, mm=0, ss=0, next_day=False):
@@ -179,7 +179,7 @@ class CardTests(UiCase):
         self.tick(at(18))
         c = ui.card(now=at(18, 1))
         self.assertEqual(c["line"]["text"], "Waiting")
-        self.assertIn("The lodge is open now", c["line"]["small"])
+        self.assertEqual(c["line"]["small"], "The lodge is open, so nothing turns on.")
 
     def test_preheat_turns_off_what_it_had_on(self):
         self.enable(one_slot())
@@ -240,6 +240,114 @@ class CardTests(UiCase):
         blob = repr(ui.card(now=at(19, 2))) + repr(ui.settings_page())
         for old in ("Lived-in", "lived-in", "lived in", "Evening lights", "evening lights"):
             self.assertNotIn(old, blob)
+
+
+class CleanupStatusTests(UiCase):
+    """Nothing says "Done" for a light that didn't turn off, and a light that may
+    still be on stays on the card after 02:00, with the zone lost or the switch off."""
+
+    def mixed(self):
+        slots = one_slot(name="Dinner")
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        slots += one_slot(ONOFF, pct=None, window=("21:00", "21:00"), sid="s2", name="Late")
+        self.broker.pick("pick:light.*", ONOFF)
+        self.ha.light(ONOFF)
+        self.enable(slots)
+        self.tick(at(18))
+        self.ha.states[RGB]["state"] = "unavailable"
+        self.ticks(at(19), at(19, 31), timedelta(minutes=1))
+
+    def test_mixed_slot_is_partly_done_while_a_later_slot_waits(self):
+        self.mixed()
+        s = status.summary(at(19, 32))
+        self.assertEqual([sl["tag"] for sl in s["slots"]], ["partly", "planned"])
+        self.assertNotEqual(s["state"], "done")
+        c = ui.card(now=at(19, 32))
+        row = c["rows"][0]
+        self.assertEqual(row["tag"], "Partly done")
+        self.assertFalse(row["check"])
+        self.assertEqual(row["small"], f"{ui.light_names([DIMMER])[DIMMER]} · off 7:30 PM")
+        self.assertNotIn(ui.light_names([RGB])[RGB], row["small"])
+        self.assertIn("off 7:30 PM", row["small"])
+        self.assertEqual([f["text"] for f in row["flags"]],
+                         [f"{ui.light_names([RGB])[RGB]} wasn’t available."])
+
+    def unconfirmed_off(self):
+        self.enable(one_slot())
+        self.tick(at(19))
+        self.ha.ignore.add(DIMMER)  # the off never shows
+        self.ticks(at(19, 30), at(19, 33), timedelta(minutes=1))
+        self.tick(at(2, 0, 30, next_day=True))
+        self.tick(at(2, 1, next_day=True))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.UNCONFIRMED)
+
+    def assert_may_be_on(self, c):
+        t = texts(c)
+        self.assertIn("Couldn’t confirm", t)
+        self.assertNotIn("will still try", t)
+        self.assertEqual(c["on_now"], [])
+
+    def test_failed_cleanup_after_two_with_the_zone_lost(self):
+        self.unconfirmed_off()
+        self.zone = clock.TzError("unknown", "Mars/Base")
+        s = status.summary(at(2, 30, next_day=True))
+        self.assertEqual(s["owned_count"], 0)
+        self.assertEqual([i["entity_id"] for i in s["may_be_on"]], [DIMMER])
+        c = ui.card(now=at(2, 30, next_day=True))
+        self.assertEqual(c["line"]["text"], "Can’t plan tonight")
+        self.assert_may_be_on(c)
+
+    def test_failed_cleanup_after_two_with_the_switch_off_and_no_lights(self):
+        self.unconfirmed_off()
+        LightsConfig.objects.update(enabled=False)
+        self.allow()
+        self.assert_may_be_on(ui.card(now=at(2, 30, next_day=True)))
+
+    def test_failed_cleanup_after_two_with_the_switch_off_and_grants_unreadable(self):
+        self.unconfirmed_off()
+        LightsConfig.objects.update(enabled=False)
+        self.grants_unreadable()
+        self.assert_may_be_on(ui.card(now=at(2, 30, next_day=True)))
+
+    def test_no_will_still_try_after_the_cutoff(self):
+        self.enable(one_slot())
+        self.tick(at(19))
+        self.ha.ignore.add(DIMMER)
+        self.tick(at(19, 30))
+        LightsConfig.objects.update(enabled=False)
+        self.assertIn("will still try", texts(ui.card(now=at(1, 59, next_day=True))))
+        self.assertNotIn("will still try", texts(ui.card(now=at(2, 0, 30, next_day=True))))
+
+    def test_done_with_one_light_unconfirmed_counts_the_others(self):
+        slots = one_slot()
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        self.enable(slots)
+        self.tick(at(19))
+        self.ha.ignore.add(RGB)
+        self.ticks(at(19, 30), at(19, 31), timedelta(minutes=1))
+        self.tick(at(2, 0, 30, next_day=True))
+        c = ui.card(now=at(2, 5, next_day=True))
+        notes = [n["text"] for n in c["notes"] if n["tone"] == "ok"]
+        self.assertEqual(notes, ["The other 1 light it used is off (last at 7:30 PM)."])
+
+
+class BackOnTests(UiCase):
+    def test_back_on_after_the_last_start_says_tomorrow(self):
+        slots = one_slot(name="Dinner") + one_slot(RGB, window=("19:40", "19:40"), sid="s2", name="Late")
+        self.enable(slots)
+        self.tick(at(19))
+        LightsConfig.objects.update(enabled=False)
+        engine.cancel_starts("turned_off", now=at(19, 5))
+        self.enable()
+        engine.revive_starts(at(19, 45))
+        self.ticks(at(19, 45), at(19, 47), timedelta(minutes=1))  # Dinner's light goes off
+        c = ui.card(now=at(19, 50))
+        self.assertEqual(c["line"]["text"], "Back on from tomorrow")
+        self.assertIn("cancelled when it was turned off", c["line"]["small"])
+        st = status.summary(at(19, 50))
+        late = [sl for sl in st["slots"] if sl["slot"] == "s2"][0]
+        row = ui._row(late, ui.light_names([RGB]), clock.zone(), {})
+        self.assertEqual(row["small"], "Cancelled when Presence lighting was turned off at 7:05 PM")
 
 
 class SettingsPageTests(UiCase):

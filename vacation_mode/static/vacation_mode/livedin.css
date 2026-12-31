@@ -25,6 +25,8 @@
 .li-tog.busy { opacity: .6; pointer-events: none; }
 .li-state { margin-top: 14px; font-size: 17px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
 .li-state small { font-weight: 400; color: var(--li-mut); font-size: 15px; }
+.li-state > span { line-height: 1.4; }
+#li-builtin a { color: var(--li-acc2); font-weight: 600; text-decoration: underline; }
 .li-state.ok { color: var(--li-grn2); } .li-state.warn { color: var(--li-warn); } .li-state.bad { color: var(--li-red2); }
 .li-onnow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .li-onnow span { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 12px;

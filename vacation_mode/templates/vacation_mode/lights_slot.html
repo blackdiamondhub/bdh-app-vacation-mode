@@ -10,7 +10,7 @@
     <div class="crumb"><a href="{% url 'vacation_mode_lights' %}">‹ Presence lighting</a></div>
     <div class="hst-head"><div>
         <h2 id="li-title">{% if ed.is_new %}New {{ slot_word }}{% else %}{{ ed.slot.name }}{% endif %}</h2>
-        <p>When the {{ slot_word }} ends it turns off the lights it turned on, unless someone changed them or the lodge was opened.
+        <p>When the {{ slot_word }} ends it tries to turn off the lights it turned on, unless someone changed them or the lodge was opened.
            A {{ slot_word }} is skipped if it’s still light out when it would start.</p>
     </div></div>
 

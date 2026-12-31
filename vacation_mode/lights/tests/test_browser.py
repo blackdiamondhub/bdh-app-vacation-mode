@@ -18,11 +18,20 @@ from django.contrib.auth.models import User
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import Client, override_settings, tag
 
-from vacation_mode.models import LightsConfig
+from vacation_mode.models import LightsConfig, NightPlan
 from vacation_mode.tests import BM_PREVIEW, BM_STATUS, BM_URL, SELENIUM_AVAILABLE, _chrome_service
 
 from .. import clock, plan, ui
-from .base import DIMMER, LODGE, ONOFF, LightsSetup, local, one_slot
+from .base import DEFAULT_LIGHTS, DIMMER, LODGE, ONOFF, LightsSetup, local, one_slot
+
+def contrast(a, b):
+    def lum(c):
+        c = [v / 255 for v in c]
+        c = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    hi, lo = sorted((lum(a), lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
 
 if SELENIUM_AVAILABLE:
     from selenium import webdriver
@@ -214,6 +223,22 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         away, today, run to ``hh:mm`` (7:01 PM: Dinner's dimmed lights are on)."""
         self.enable(plan.default_slots())
         self.run_until(hh, mm)
+
+    def fresh_evening(self, hh=19, mm=1):
+        """Start tonight over (no plan, every light off, switch on), so each screen
+        size sees the same state rather than what the last size left."""
+        NightPlan.objects.all().delete()
+        for eid in DEFAULT_LIGHTS:
+            self.ha.light(eid)
+        self.evening(hh, mm)
+
+    def switch_to(self, want):
+        tog = self.driver.find_element(By.CSS_SELECTOR, "#livedin [data-li-toggle]")
+        self.click(tog)
+        WebDriverWait(self.driver, 10).until(
+            lambda d: d.find_element(By.CSS_SELECTOR, "#livedin [data-li-toggle]")
+            .get_attribute("aria-checked") == ("true" if want else "false"))
+        self.assertEqual(LightsConfig.get().enabled, want)
 
     # --- the settings page -----------------------------------------------------------
     def test_settings_page_fits_at_every_width(self):
@@ -419,11 +444,10 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
     def test_off_switch_stays_when_the_mode_service_is_down(self):
         """The mode service (AppDaemon) not answering hides the mode cards, never the
         card's switch: it can still be turned off."""
-        self.evening()
         self.bm_down = True
         for w, h in (FRAME, (390, 844)):
             with self.subTest(width=w):
-                LightsConfig.objects.update(enabled=True)
+                self.fresh_evening()
                 self.size(w, h)
                 card = self.open("/vacation_mode/", "#livedin [data-li-toggle]")
                 self.assertTrue(card.is_displayed())
@@ -431,6 +455,27 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
                 self.shot("state_modes_down", w, h)
                 self.click(card)
                 WebDriverWait(self.driver, 10).until(lambda d: not LightsConfig.get().enabled)
+
+    def test_off_then_on_the_same_evening(self):
+        """Turned off at 7:02 PM and back on at 7:50 PM: the slots due in between stay
+        cancelled, later ones run. Each size starts the evening over."""
+        for w, h in (FRAME, (390, 844)):
+            with self.subTest(width=w):
+                self.fresh_evening()
+                self.size(w, h)
+                self.open("/vacation_mode/", "#li-slot #livedin")
+                self.switch_to(False)
+                self.run_until(19, 49, start=self.at(19, 3))
+                self.open("/vacation_mode/", "#li-slot #livedin")
+                self.switch_to(True)
+                card = self.open("/vacation_mode/", "#li-slot #livedin")
+                self.assertIn("Cancelled when Presence lighting was turned off at 7:02 PM", card.text)
+                self.assertTrue(self.actions(slot="kids_bedtime", kind="on", state="planned").exists())
+                self.assertFalse(self.actions(slot="living_room", kind="on", state="planned").exists())
+                self.layout_ok(f"back on {w}")
+                self.tags_ok(f"back on {w}")
+                self.placed_ok(w)
+                self.shot("state_back_on", w, h)
 
     def placed_ok(self, w):
         """Last card in the right-hand column (after "Here now?", above Dry run); on a
@@ -474,7 +519,8 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.ha.occupancy("home")
         self.bm_status["occupancy"] = "home"
         self.evening(18, 0)
-        self.card_state("waiting", "Waiting")
+        card = self.card_state("waiting", "Waiting")
+        self.assertIn("The lodge is open, so nothing turns on.", card.text)
 
     def test_state_paused(self):
         self.enable(plan.default_slots())
@@ -559,5 +605,22 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
                 self.shot("state_builtin_page", w, h)
                 page = self.open("/vacation_mode/lights/", "#li-settings")
                 self.assertIn("It needs the lodge’s mode service (AppDaemon)", page.text)
+                link = page.find_element(By.CSS_SELECTOR, "#li-builtin a")
+                fg, bg = self.driver.execute_script("""
+                    function rgba(c) { var v = c.match(/[\\d.]+/g).map(Number); return [v[0], v[1], v[2], v.length > 3 ? v[3] : 1]; }
+                    var a = arguments[0], layers = [], el = a.closest('#li-builtin'), bg = null;
+                    for (; el && !bg; el = el.parentElement) {
+                        var cs = getComputedStyle(el), l = rgba(cs.backgroundColor);
+                        if (l[3] >= 1) { bg = l.slice(0, 3); break; }
+                        layers.push(l);
+                        // A gradient page: the lightest of its colours is the worst case.
+                        var stops = (cs.backgroundImage.match(/rgba?\\([^)]*\\)/g) || []).map(rgba);
+                        if (stops.length) bg = stops.map(function (c) { return c.slice(0, 3); })
+                            .sort(function (x, y) { return (y[0] + y[1] + y[2]) - (x[0] + x[1] + x[2]); })[0];
+                    }
+                    bg = bg || [255, 255, 255];
+                    layers.reverse().forEach(function (l) { bg = [0, 1, 2].map(function (i) { return l[i] * l[3] + bg[i] * (1 - l[3]); }); });
+                    return [rgba(getComputedStyle(a).color).slice(0, 3), bg];""", link)
+                self.assertGreaterEqual(contrast(fg, bg), 4.5, f"Manage link on the banner {fg} on {bg}")
                 self.layout_ok(f"builtin settings {w}")
                 self.shot("state_builtin_settings", w, h)

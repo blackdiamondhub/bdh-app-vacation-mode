@@ -133,13 +133,15 @@ def light_options():
         out["unread"] = True
         return out
     out["states"] = states
-    areas = _areas(approved)
+    areas, reg_groups = _registry(approved)
     names = light_names(approved, states)
     for eid in sorted(approved):
         st = states.get(eid)
         if st is None:
             continue  # Home Assistant doesn't know it (removed or renamed)
-        if house.is_group(st):
+        if house.is_group(st) or eid in reg_groups:
+            # A group by its members, or by the registry (a group light shows
+            # no members while they're unavailable).
             out["groups"].add(eid)
             continue
         out["lights"].append({"entity_id": eid, "name": names[eid], "area": areas.get(eid) or "",
@@ -148,24 +150,28 @@ def light_options():
     return out
 
 
-def _areas(entity_ids):
-    """{entity_id: area name} from HA's registries (an entity's own area, else its device's)."""
+def _registry(entity_ids):
+    """``({entity_id: area name}, {group entity_ids})`` from HA's registries: an
+    entity's own area, else its device's; groups are entities of the ``group``
+    platform."""
     try:
         reg = ha.get_registry()
     except (BrokerError, ha.HAError, OSError) as exc:
         log.info("presence lighting: no registry for areas: %s", exc)
-        return {}
+        return {}, set()
     area_name = {a.get("area_id"): a.get("name") for a in reg.get("areas") or () if a.get("area_id")}
     dev_area = {d.get("id"): d.get("area_id") for d in reg.get("devices") or ()}
-    out = {}
+    out, groups = {}, set()
     wanted = set(entity_ids)
     for e in reg.get("entities") or ():
         eid = e.get("entity_id")
         if eid in wanted:
+            if e.get("platform") == "group":
+                groups.add(eid)
             aid = e.get("area_id") or dev_area.get(e.get("device_id"))
             if aid and area_name.get(aid):
                 out[eid] = area_name[aid]
-    return out
+    return out, groups
 
 
 # --- slots in plain words ------------------------------------------------------------
@@ -389,6 +395,7 @@ def keep_allowed(slot, current=None, opts=None):
     opts = opts if opts is not None else light_options()
     keep = {li.get("entity_id") for li in (current or {}).get("lights") or () if isinstance(li, dict)}
     keep |= {li["entity_id"] for li in opts["lights"]}
+    keep -= opts.get("groups") or set()  # never a group, even one the slot already has
     return dict(slot, lights=[li for li in slot["lights"] if li["entity_id"] in keep])
 
 
@@ -530,7 +537,10 @@ _SKIP_WORDS = {
     "already_on": "Its lights were already on",
     "changed": "Its lights changed outside the routine",
     "start_unconfirmed": "No reply when turning on",
+    "read_denied": "The hub wouldn’t let it read its lights",
 }
+# Lights in a partly done slot that never turned on.
+_NOT_ON = (A.SKIPPED, A.LEFT_ALONE, A.EXPIRED, A.FAILED, A.CANCELLED)
 
 
 def _row(s, names, tz, relinq):
@@ -567,9 +577,19 @@ def _row(s, names, tz, relinq):
             flags.append(_note("wn", f"{n} is a light group, so it’s skipped."))
         elif li["reason"] == "unavailable" and tag != "wont_run":
             flags.append(_note("neu", f"{n} wasn’t available."))
+        elif tag == "partly" and li["state"] in _NOT_ON:
+            why = _SKIP_WORDS.get(li["reason"])
+            flags.append(_note("neu", f"{n} didn’t turn on" + (f": {why[0].lower()}{why[1:]}." if why else ".")))
     if tag in ("skipped", "wont_run"):
         reasons = [li["reason"] for li in s["lights"] if li["reason"]]
         small = _SKIP_WORDS.get(reasons[0], "It won’t run tonight") if reasons else "It won’t run tonight"
+        off_at = next((li["at"] for li in s["lights"] if li["reason"] == "turned_off" and li.get("at")), None)
+        if reasons and reasons[0] == "turned_off" and off_at:
+            small = f"Cancelled when Presence lighting was turned off at {clock.hm(off_at, tz)}"
+    elif tag == "partly":
+        small = ", ".join(names[li["entity_id"]] for li in s["lights"] if li["state"] == A.DONE)
+        if s.get("off_at"):
+            small += f" · off {clock.hm(s['off_at'], tz)}"
     else:
         small = ", ".join(lights)
         if tag == "done" and s.get("off_at"):
@@ -590,6 +610,7 @@ TAGS = {
     "done": ("Done", "ok"), "on_now": ("On now", "go"), "planned": ("Planned", "cx"),
     "skipped": ("Skipped", "cx"), "left_alone": ("Left alone", "cx"), "changed": ("Changed", "cx"),
     "not_confirmed": ("Not confirmed", "wn"), "wont_run": ("Won’t run", "wn"),
+    "partly": ("Partly done", "cx"),
 }
 
 
@@ -626,7 +647,8 @@ def card(now=None):
     def cleanup(owned=True):
         """What it still has to turn off, and what may be on: shown first."""
         notes = []
-        if owned and s["owned_count"]:
+        cutoff = s.get("off_cutoff")
+        if owned and s["owned_count"] and (cutoff is None or now < cutoff):
             notes.append(_note("neu", f"It will still try to turn off the "
                                       f"{plural(s['owned_count'], 'light')} it turned on tonight, on time."))
         return notes + blocked + may
@@ -711,9 +733,8 @@ def card(now=None):
         out["notes"].append(_note("wn", text))
         return out
     if state in ("home", "preheat") and not s["wrote"]:
-        now_is = ("The lodge is open now." if state == "home"
-                  else "The lodge is warming up for an arrival now.")
-        line("Waiting", f"Runs only while the lodge is away. {now_is}")
+        line("Waiting", "The lodge is open, so nothing turns on." if state == "home"
+             else "The lodge is warming up for an arrival, so nothing turns on.")
         out["notes"] += cleanup(owned=False)
         out["foot"] = plan_span_text(slots)
         return out
@@ -744,7 +765,7 @@ def card(now=None):
                  tone="warn", icon="warn")
             out["notes"] += cleanup()
             if used:
-                out["notes"].append(_note("ok", f"The {plural(used, 'light')} it confirmed off "
+                out["notes"].append(_note("ok", f"The other {plural(used, 'light')} it used "
                                                 f"{_is_are(used)} off{last}."))
         elif used:
             line("Done for tonight", tone="ok", icon="check")
@@ -766,6 +787,13 @@ def card(now=None):
         for sl in s["slots"]:
             out["notes"] += [f for f in _row(sl, names, tz, s["relinquished"])["flags"]
                              if f.get("href") and f not in out["notes"]]
+        if cfg.enabled and not s["may_be_on"] and any(
+                li["state"] == A.CANCELLED and li["reason"] == "turned_off"
+                for sl in s["slots"] for li in sl["lights"]):
+            # Turned back on after tonight's last start time: nothing more runs tonight.
+            line("Back on from tomorrow", "Tonight’s remaining slots were cancelled when it was turned off. "
+                 + first_start_text(slots))
+            return out
         out["foot"] = first_start_text(slots)
         return out
     # away or paused: tonight's timeline.
