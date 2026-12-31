@@ -50,8 +50,9 @@ restart picks up where it left off without replaying a start:
   reply never holds up a write (the next one is just skipped until it answers).
   A read that fails fast never turns an overdue retry into a busy loop: it waits
   :data:`RETRY_AFTER` (in the last pass, :data:`FINAL_RETRY`). An off has had
-  its last pass only once its write was actually sent in it (judged when it's
-  sent); a refusal at the hub sends nothing and doesn't count.
+  its last pass only once its write was actually sent in it, judged at the call
+  (after the save that records it), where 02:00 is checked too: nothing is
+  sent after 02:00. A refusal at the hub sends nothing and doesn't count.
 * A light gets at most one write per tick, even when the reply to its off
   didn't come back. When one slot ends and a later one starts on the same light
   in the same tick (a retry of an earlier off included, worked out before any
@@ -59,7 +60,9 @@ restart picks up where it left off without replaying a start:
   the light was changed by hand, which lets it go as usual. The earlier slot's
   off is done as handed over only once that ON is confirmed, in the same save;
   if the ON is refused, not confirmed or a restart cuts in, the off is still
-  owed and goes if the light is as either slot left it.
+  owed and goes if the light is as either slot left it. A third slot never
+  drops it while such a start could explain the light; that slot leaves the
+  light alone and the off goes.
 * A light shared by two slots: when the later slot reads it off and turns it
   on, the earlier slot's off is done. An off is never sent while a later slot
   owns the light.
@@ -726,6 +729,12 @@ def _start(t, a):
         # An earlier slot still has this light on (its off hasn't gone, or didn't
         # take effect): one write, this slot's ON, unless someone changed it.
         p_on, p_off = prev
+        if st.get("state") != "off" and _uncertain_explains(night, p_on, st, before=a.due):
+            # A start in between was cut short (a restart part way through a
+            # handover) and may have left it like this: the earlier slot still
+            # owes its off (it goes in this tick's second sweep), and this slot
+            # doesn't take on a light it can't account for.
+            return no(A.LEFT_ALONE, "already_on")
         if st.get("state") == "off" or house.changed(p_on.fingerprint, st):
             _relinquish(night, p_on, p_off, t.now())
             return no(A.LEFT_ALONE, "changed")
@@ -794,6 +803,17 @@ def _taken_by_later(night, on):
     return later.filter(state=A.OWNED).first() or later.order_by("-due").first()
 
 
+def _uncertain_explains(night, on, st, before=None):
+    """A later start on ``on``'s light whose outcome isn't known (no reply, not
+    confirmed, cut short by a restart) could have left the light as ``st`` is."""
+    later = night.actions.filter(kind=A.ON, entity_id=on.entity_id, due__gt=on.due,
+                                 state__in=(A.ATTEMPTING, A.UNCONFIRMED))
+    if before is not None:
+        later = later.filter(due__lt=before)
+    dim = house.dimmable(st)
+    return any(house.matches_on(st, b.pct, dim) for b in later)
+
+
 def _relinquish(night, on, off, now):
     night.relinquished[on.entity_id] = {"at": now.isoformat(), "slot": on.slot}
     night.save(update_fields=["relinquished"])
@@ -853,14 +873,10 @@ def _stop(t, a):
         # it's that slot's, so this off is never sent.
         _end(on, A.DONE, "")
         return _end(a, A.DONE, "", a.attempted_at or now)
-    if later is not None:
-        # A later slot's start on it is uncertain (no reply, not confirmed, a
-        # restart part way through a handover): this off is still owed. It goes
-        # if the light is as this slot or that start left it; anything else is
-        # someone's change, and it's let go.
-        if house.changed(on.fingerprint, st) and not house.matches_on(st, later.pct, house.dimmable(st)):
-            return _relinquish(night, on, a, now)
-    elif house.changed(on.fingerprint, st):
+    if house.changed(on.fingerprint, st) and not _uncertain_explains(night, on, st):
+        # Not as this slot left it, nor as any later start whose outcome isn't
+        # known (a restart part way through a handover) could have left it:
+        # someone's change, and it's let go. Otherwise the off is still owed.
         return _relinquish(night, on, a, now)
     if ok is not None and a.entity_id not in ok:
         # The admin removed the pick: never send it; try again while it still has it.
@@ -876,8 +892,17 @@ def _stop(t, a):
         # At most one write per light per tick, even one whose reply didn't come
         # back (it may have happened): the next tick reads it and decides.
         return None
+    was = (a.state, a.attempted_at, a.tries)
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
     a.save(update_fields=["state", "attempted_at", "tries"])
+    # The time it's sent, taken after the journal save, right at the call: that
+    # decides the 02:00 cutoff and whether it was in the last pass.
+    sent_at = t.now()
+    if sent_at >= night.off_cutoff:
+        # Never sent after 02:00, and nothing went out: no ATTEMPTING row left.
+        a.state, a.attempted_at, a.tries = was
+        a.save(update_fields=["state", "attempted_at", "tries"])
+        return _give_up(a, sent_at)
     t.written.add(a.entity_id)
     outcome, err = house.call("turn_off", a.entity_id)
     if outcome == "denied":
@@ -885,7 +910,7 @@ def _stop(t, a):
         a.tries -= 1
         a.save(update_fields=["tries"])
         return _retry(a, t.now(), "not_allowed", err)
-    if now >= night.off_cutoff - FINAL_LEAD:
+    if sent_at >= night.off_cutoff - FINAL_LEAD:
         # Sent (or maybe sent) in the last pass before 02:00: that pass is done.
         _final_seen.setdefault(night.pk, set()).add(a.pk)
     if outcome != "ok":

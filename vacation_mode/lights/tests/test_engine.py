@@ -886,6 +886,31 @@ class RestartTests(LightsCase):
         self.assertTrue(self.ha.is_on(DIMMER))
         self.assertEqual(self.action("a", A.OFF, DIMMER).state, A.RELINQUISHED)
 
+    def three_slots(self):
+        return two_slots(DIMMER, DIMMER) + [
+            {"id": "c", "name": "C", "after": "b", "edge": "end", "gap": [1, 1], "dur": [20, 20],
+             "lights": [{"entity_id": DIMMER, "pct": 30}]}]
+
+    def test_a_third_slot_doesnt_drop_the_off_after_a_cut_short_handover(self):
+        # A 19:00-19:30 at 50%, B 19:31-19:51 at 70%, C 19:52-20:12 at 30%.
+        self.enable(self.three_slots())
+        self.tick(at(19, 0))
+        with self.crash_after_write(), self.assertRaises(Died):
+            self.tick(at(19, 31, 30))  # B's 70% went out; the app died before confirming
+        engine.recover()
+        # The app is back just as C is due: nobody touched the light.
+        self.tick(at(19, 52, 30))
+        off = self.action("a", A.OFF, DIMMER)
+        self.assertNotEqual(off.state, A.RELINQUISHED)
+        self.assertNotIn(DIMMER, NightPlan.objects.get().relinquished)
+        # A's off went (no light left on with nobody owing it), B wasn't replayed.
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)], ["turn_on", "turn_on", "turn_off"])
+        self.assertEqual(self.action("c", A.ON, DIMMER).state, A.LEFT_ALONE)
+        self.ticks(at(19, 53), at(20, 20), timedelta(minutes=1))
+        self.assertEqual(self.action("a", A.OFF, DIMMER).state, A.DONE)
+        self.assertEqual(len(self.ha.light_writes(entity_id=DIMMER)), 3)
+
     def test_restart_after_a_handover_leaves_it_with_the_later_slot(self):
         self.enable(two_slots(DIMMER, DIMMER))
         self.tick(at(19, 0))
@@ -1585,6 +1610,37 @@ class FinalPassCrossingTests(LightsCase):
         out, end = self.timed_tick(at(1, 59, 44, next_day=True))
         self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
         self.assertIsNone(out["wake_at"])  # its last pass happened: no extra wake
+
+    def slow_journal(self, seconds):
+        """The save that marks an off as being sent takes ``seconds``."""
+        real = A.save
+        case = self
+
+        def save(this, *args, **kw):
+            real(this, *args, **kw)
+            if this.kind == A.OFF and this.state == A.ATTEMPTING:
+                case.elapsed += seconds
+        self._patch("vacation_mode.models.PlanAction.save", save)
+
+    def test_an_off_whose_journal_save_crosses_into_the_last_pass_counts(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.ha.ignore.add(DIMMER)
+        self.ha.lose_reply.add(DIMMER)
+        self.slow_journal(1.2)
+        out, end = self.timed_tick(at(1, 59, 44, next_day=True))  # sent at 1:59:45.2
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
+        self.assertIsNone(out["wake_at"])  # its last pass happened: no extra wake
+
+    def test_an_off_whose_journal_save_crosses_two_is_never_sent(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.slow_journal(1)
+        self.tick(at(1, 59, 59, next_day=True) + timedelta(milliseconds=500))
+        self.assertEqual(self.ha.light_writes("turn_off"), [])  # would have gone at 2:00:00.5
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertNotEqual(off.state, A.ATTEMPTING)
+        self.assertEqual((off.state, off.reason, off.tries), (A.UNCONFIRMED, "deadline", 0))
 
     def test_a_refusal_in_the_last_pass_isnt_its_last_pass(self):
         self.enable(one_slot())
