@@ -173,7 +173,8 @@
     <div id="li-park" hidden>
         {% include "vacation_mode/_lights_icons.html" %}
         <section class="card li-card" id="livedin" aria-label="Presence lighting"
-                 data-url="{% url 'vacation_mode_lights_card' %}" data-toggle="{% url 'vacation_mode_lights_toggle' %}">
+                 data-url="{% url 'vacation_mode_lights_card' %}" data-toggle="{% url 'vacation_mode_lights_toggle' %}"
+                 data-csrf="{{ csrf_token }}">
             {% include "vacation_mode/_lights_card.html" %}
         </section>
     </div>
@@ -501,7 +502,15 @@
         const m = document.getElementById('main');
         const li = document.getElementById('livedin');
         if (li) document.getElementById('li-park').appendChild(li);
-        if (!status) { m.innerHTML = ''; return; }
+        if (!status) {
+            // The mode service didn't answer: the error banner says so. Keep the
+            // Presence lighting card (its switch must stay usable) and keep polling.
+            m.innerHTML = li ? '<div class="grid"><div class="col">' + LI_SLOT + '</div></div>' : '';
+            const s0 = document.getElementById('li-slot');
+            if (li && s0) s0.appendChild(li);
+            schedulePoll();
+            return;
+        }
         if (!pick) pick = defaultPick();
         const op = activeOp();
         if (!op) editingArrival = false;

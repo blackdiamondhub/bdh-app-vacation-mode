@@ -122,7 +122,7 @@ class CardTests(UiCase):
         self.ticks(at(19, 29), at(1, 0, next_day=True), timedelta(minutes=10))
         c = ui.card(now=at(1, 1, next_day=True))
         self.assertEqual(c["line"]["text"], "Done for tonight")
-        self.assertRegex(texts(c), r"All 1 light it used are off \(last at 7:\d\d PM\)")
+        self.assertRegex(texts(c), r"The 1 light it used is off \(last at 7:\d\d PM\)")
 
     def test_done_without_confirmed_off_never_says_off(self):
         self.enable(one_slot())
@@ -135,7 +135,9 @@ class CardTests(UiCase):
         self.assertNotIn("Done for tonight", c["line"]["text"])
 
     def test_changed_outside_the_routine(self):
-        self.enable(one_slot())
+        self.ha.light(ONOFF)
+        self.allow(*DEFAULT_LIGHTS, ONOFF)
+        self.enable(one_slot() + one_slot(ONOFF, pct=None, window=("21:00", "21:00"), sid="s2", name="Late"))
         self.ticks(at(19), at(19, 1), timedelta(minutes=1))
         self.ha.touch(DIMMER, brightness=200)  # a wall dimmer
         self.ticks(at(19, 2), at(19, 31), timedelta(minutes=1))
@@ -143,6 +145,24 @@ class CardTests(UiCase):
         c = ui.card(now=at(19, 32))
         self.assertIn("changed outside the routine", texts(c))
         self.assertEqual(self.ha.light_writes("turn_off"), [])
+        row = c["rows"][0]
+        self.assertEqual(row["tag"], "Changed")
+        self.assertRegex(row["small"], r"ended 7:30 PM")
+
+    def test_end_of_night_counts_only_lights_it_still_controlled(self):
+        self.ha.light(ONOFF)
+        self.allow(*DEFAULT_LIGHTS, ONOFF)
+        self.enable([dict(one_slot()[0], lights=[{"entity_id": DIMMER, "pct": 50},
+                                                {"entity_id": ONOFF, "pct": None}])])
+        self.ticks(at(19), at(19, 1), timedelta(minutes=1))
+        self.ha.touch(DIMMER, state="off")  # turned off by hand: released, not counted
+        self.ticks(at(19, 2), at(1, 0, next_day=True), timedelta(minutes=10))
+        c = ui.card(now=at(1, 1, next_day=True))
+        self.assertEqual(c["line"]["text"], "Done for tonight")
+        t = texts(c)
+        self.assertRegex(t, r"The 1 light it still controlled is off \(last at 7:\d\d PM\)")
+        self.assertIn("Kitchen Main Lights changed outside the routine and was left as it is.", t)
+        self.assertNotIn("2 lights", t)
 
     def test_home_after_writing_leaves_lights(self):
         self.enable(one_slot())
@@ -150,7 +170,7 @@ class CardTests(UiCase):
         self.ha.occupancy("home")
         self.tick(at(19, 5))
         c = ui.card(now=at(19, 6))
-        self.assertEqual(c["line"]["text"], "Stopped: lodge is Home")
+        self.assertEqual(c["line"]["text"], "Stopped: lodge opened")
         self.assertIn("anything on stays on", texts(c))
 
     def test_home_before_anything_ran_is_waiting(self):
@@ -159,7 +179,7 @@ class CardTests(UiCase):
         self.tick(at(18))
         c = ui.card(now=at(18, 1))
         self.assertEqual(c["line"]["text"], "Waiting")
-        self.assertIn("It’s Home now", c["line"]["small"])
+        self.assertIn("The lodge is open now", c["line"]["small"])
 
     def test_preheat_turns_off_what_it_had_on(self):
         self.enable(one_slot())

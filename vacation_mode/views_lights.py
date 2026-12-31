@@ -10,7 +10,7 @@ from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
-from .lights import plan, ui
+from .lights import engine, plan, ui
 from .models import LightsConfig
 from .views import admin_required
 
@@ -40,6 +40,10 @@ def toggle_view(request):
         if cfg.enabled != want:
             cfg.enabled = want
             cfg.save(update_fields=["enabled", "updated_at"])
+        if not want:
+            # For good: turning it back on tonight doesn't bring tonight's starts
+            # back. Lights it has on still go off on time.
+            engine.cancel_starts("turned_off")
     return _card(request)
 
 
@@ -78,7 +82,8 @@ def slot_view(request, sid=None):
         raise Http404("No such slot")
     if request.method == "POST":
         new_id = ui.new_slot_id(request.POST.get("name"), slots) if is_new else sid
-        slot = ui.keep_allowed(ui.slot_from_form(request.POST, new_id), current)
+        opts = ui.light_options()
+        slot = ui.keep_allowed(ui.slot_from_form(request.POST, new_id), current, opts=opts)
         draft = ui.with_slot(slots, slot)
         problems = plan.validate(draft)
         if not problems:
@@ -87,7 +92,7 @@ def slot_view(request, sid=None):
                 cfg.slots = draft
                 cfg.save(update_fields=["slots", "updated_at"])
             return redirect(reverse("vacation_mode_lights") + "?saved=1")
-        ctx = ui.editor(slot, slots, is_new, problems=_mine(problems, new_id))
+        ctx = ui.editor(slot, slots, is_new, problems=_mine(problems, new_id), opts=opts)
         return render(request, "vacation_mode/lights_slot.html", {"ed": ctx, "failed": True, **ui.WORDS}, status=400)
     slot = ui.blank_slot(slots) if is_new else current
     return render(request, "vacation_mode/lights_slot.html",

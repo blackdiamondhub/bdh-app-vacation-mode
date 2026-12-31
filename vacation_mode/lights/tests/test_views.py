@@ -80,6 +80,44 @@ class ToggleTests(ViewCase):
         self.assertEqual(self.client.get(BASE + "toggle/").status_code, 405)
 
 
+class CsrfTests(ViewCase):
+    """The switch through CSRF checks, with the token the way the page gives it to
+    the script (data-csrf on the card). The plain test client skips CSRF, which
+    is how a 403 on the real page went unnoticed."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = Client(enforce_csrf_checks=True)
+        self.client.force_login(User.objects.get(username="admin"))
+
+    def token(self):
+        import re
+        page = self.client.get("/vacation_mode/").content.decode()
+        m = re.search(r'id="livedin"[^>]*data-csrf="([^"]+)"', page)
+        self.assertIsNotNone(m, "the card carries no CSRF token")
+        return m.group(1)
+
+    def test_switch_on_and_off_with_the_page_token(self):
+        self.enable(one_slot())
+        LightsConfig.objects.update(enabled=False)
+        tok = self.token()
+        self.assertEqual(self.client.post(BASE + "toggle/", {"enabled": "1"}).status_code, 403)
+        r = self.client.post(BASE + "toggle/", {"enabled": "1"}, HTTP_X_CSRFTOKEN=tok)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(LightsConfig.get().enabled)
+        r = self.client.post(BASE + "toggle/", {"enabled": "0"}, HTTP_X_CSRFTOKEN=tok)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(LightsConfig.get().enabled)
+
+    def test_off_works_with_the_page_token_when_grants_are_unreadable(self):
+        self.enable(one_slot())
+        tok = self.token()
+        self.grants_unreadable()
+        r = self.client.post(BASE + "toggle/", {"enabled": "0"}, HTTP_X_CSRFTOKEN=tok)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(LightsConfig.get().enabled)
+
+
 def form(**kw):
     d = {"name": "Dessert", "mode": "time", "win_from": "20:00", "win_to": "20:10",
          "dur_min": "20", "dur_max": "30", "light": [DIMMER], f"pct:{DIMMER}": "40"}
@@ -178,6 +216,39 @@ class SlotTests(ViewCase):
         r = self.client.post(BASE + "slots/din/", form(name="Dinner", win_from="19:00", win_to="19:00"))
         self.assertEqual(r.status_code, 302)
         self.assertEqual(LightsConfig.get().slots[0]["lights"], [{"entity_id": DIMMER, "pct": 40}])
+
+    def test_a_group_cant_be_added(self):
+        grp = "light.downstairs"
+        self.broker.pick("pick:light.*", grp)
+        self.ha.light(grp, template=DIMMER)["attributes"]["entity_id"] = [DIMMER, ONOFF]
+        self.enable([])
+        r = self.client.post(BASE + "slots/new/", form(light=[grp, DIMMER], **{f"pct:{grp}": "40"}))
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(LightsConfig.get().slots[0]["lights"], [{"entity_id": DIMMER, "pct": 40}])
+
+    def test_a_light_home_assistant_doesnt_know_cant_be_added(self):
+        gone = "light.removed_lamp"
+        self.broker.pick("pick:light.*", gone)  # allowed on the hub, but not in HA any more
+        self.enable([])
+        r = self.client.post(BASE + "slots/new/", form(light=[gone, DIMMER], **{f"pct:{gone}": "40"}))
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(LightsConfig.get().slots[0]["lights"], [{"entity_id": DIMMER, "pct": 40}])
+
+    def test_nothing_new_is_added_while_the_grants_cant_be_read(self):
+        self.ha.light(ONOFF)
+        self.enable(one_slot(DIMMER, sid="din"))
+        self.grants_unreadable()
+        r = self.client.post(BASE + "slots/din/", form(name="Dinner", win_from="19:00", win_to="19:00",
+                                                       light=[DIMMER, ONOFF], **{f"pct:{ONOFF}": "onoff"}))
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(LightsConfig.get().slots[0]["lights"], [{"entity_id": DIMMER, "pct": 40}])
+
+    def test_nothing_new_is_added_while_home_assistant_is_down(self):
+        self.enable([])
+        self.ha.down = True
+        r = self.client.post(BASE + "slots/new/", form())
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(LightsConfig.get().slots[0]["lights"], [])
 
 
 class CheckTests(ViewCase):

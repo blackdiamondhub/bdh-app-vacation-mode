@@ -11,13 +11,14 @@
     <div class="hst-head"><div>
         <h2>Presence lighting</h2>
         <p>While the lodge is away, these {{ slot_words }} turn lights on in the evening so it looks like someone’s there.
-           Times vary a little each evening. Turn it on or off on the Vacation Mode page.</p>
+           Times vary a little each evening.{% if not page.builtin %} Turn it on or off on the Vacation Mode page.{% endif %}</p>
     </div></div>
     {% if saved %}<span hidden data-saved-text="{{ saved_text }}"></span>{% endif %}
 
     {% if page.builtin %}
-    <div class="hst-note bad">It needs the lodge’s mode service (AppDaemon), which keeps the lodge’s away state right.
-        With the built-in steps it won’t turn any lights on.</div>
+    <div class="hst-note bad" id="li-builtin">Presence lighting can’t run on this hub. It needs the lodge’s mode service (AppDaemon)
+        to know when the lodge is away, and this hub uses Vacation Mode’s built-in steps. You can still edit the plan.
+        The mode service is set with “bdl_modes URL” on the <a target="_top" href="{{ page.hub_manage }}">app’s Manage page</a>.</div>
     {% endif %}
     {% if page.plan_problems %}
     <div class="hst-note bad">The plan has {{ page.plan_problems }} problem{{ page.plan_problems|pluralize }}, so no lights turn on until

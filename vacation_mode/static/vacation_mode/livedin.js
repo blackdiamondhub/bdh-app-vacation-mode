@@ -4,7 +4,11 @@
 (function () {
     'use strict';
 
+    // The SDK runtime's CSRF cookie is app-prefixed and HttpOnly, so the token comes
+    // from the page: data-csrf on the card, or a form's hidden input.
     function csrf() {
+        var d = document.querySelector('[data-csrf]');
+        if (d && d.getAttribute('data-csrf')) return d.getAttribute('data-csrf');
         var el = document.querySelector('input[name=csrfmiddlewaretoken]');
         if (el) return el.value;
         var m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);

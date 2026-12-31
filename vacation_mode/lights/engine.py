@@ -1,12 +1,18 @@
-"""Runs the evening lights: makes each evening's plan and carries it out.
+"""Runs presence lighting: makes each evening's plan and carries it out.
 
 :func:`tick` is called by the worker about every half minute (and directly by
 tests). Everything it decides is saved before and after each write, so a
 restart picks up where it left off without replaying a start:
 
-* A start is saved as ``attempting`` before it's sent. :func:`recover` turns
-  one left over from a restart into ``unconfirmed`` (the light may be on), and
-  it's never sent again or claimed.
+* A start is saved as ``attempting`` before it's sent. One left in that state
+  (a restart, or an error part way through a tick) becomes ``unconfirmed``
+  (the light may be on): it's never sent again or claimed. An off left in that
+  state is tried again after a fresh read. Every tick settles these first, so
+  nothing waits for a restart.
+* Right before each write it reads the lodge mode, the sun and that light again,
+  and checks the time again: a slow write or confirmation earlier in the tick
+  never makes a later write act on what was true a minute ago. Due offs go
+  before due starts.
 * The routine owns a light only once it read back what it asked for, and keeps
   what it set as read back (the fingerprint: on, and the brightness if it set
   one). Before turning a light off it reads it again. Only values count
@@ -14,13 +20,22 @@ restart picks up where it left off without replaying a start:
   means someone changed it, and it's left alone for the rest of the evening.
   Timestamps never count, so an HA restart doesn't take a light from it.
 * Starts happen only while the lodge is away (``input_select.bdl_occupancy``,
-  with the away flag agreeing), after dark, before 01:00 and within a few
-  minutes of their time: a missed start is never made up later.
-* Turning off what it owns goes on while paused, at Preheat and after the
-  feature is turned off, and is retried until 02:00. At Home it lets go of
-  everything without a write.
+  with the away flag agreeing), with the mode service in use, the hub's time
+  zone known, after dark, and within a few minutes of their time, never at or
+  after their slot's end or 01:00. A start whose time passes while it can't run
+  (Home Assistant or the broker not answering, the allowed lights unreadable,
+  paused) is never made up later.
+* Turning the routine off, and the lodge being opened or starting to warm up
+  for an arrival once the evening has begun, cancel the rest of tonight's
+  starts for good (turning it back on resumes the next evening).
+* Turning off what it owns goes on while paused, for an arrival, with the time
+  zone lost and after the routine is turned off, and is retried until 02:00,
+  including while the hub refuses it (a removed pick): it's never sent while
+  refused, and goes again if the pick comes back. When the lodge is opened it
+  lets go of everything without a write.
 """
 import logging
+import time
 from datetime import timedelta
 
 from django.db import transaction
@@ -37,6 +52,8 @@ DEAD = house.DEAD
 
 A = PlanAction
 
+elapsed = time.monotonic  # tests replace it to make a write take a while
+
 
 def builtin_backend():
     """The feature needs the bdl_modes backend, which keeps the select right;
@@ -47,7 +64,9 @@ def builtin_backend():
 # --- the plan ---------------------------------------------------------------------
 
 def make_plan(evening, tz, slots):
-    """Save the plan for ``evening`` from ``slots`` (valid) and return it."""
+    """Save the plan for ``evening`` from ``slots`` (valid) and return it. A start
+    expires a few minutes after its time, and never later than its slot's end
+    or 01:00, so a late start can't leave a light on past its slot."""
     cutoff = clock.start_cutoff(evening, tz)
     with transaction.atomic():
         night = NightPlan.objects.create(evening=evening, zone=tz.key, slots=slots,
@@ -58,7 +77,7 @@ def make_plan(evening, tz, slots):
                 on = A.objects.create(
                     night=night, action_id=f"{item['slot']}:on:{eid}", slot=item["slot"],
                     slot_name=item["name"], entity_id=eid, kind=A.ON, pct=li.get("pct"),
-                    due=item["start"], expires=min(item["start"] + START_GRACE, cutoff))
+                    due=item["start"], expires=min(item["start"] + START_GRACE, item["end"], cutoff))
                 A.objects.create(
                     night=night, action_id=f"{item['slot']}:off:{eid}", slot=item["slot"],
                     slot_name=item["name"], entity_id=eid, kind=A.OFF, pct=None, pair=on,
@@ -82,29 +101,66 @@ def ensure_plan(now, tz, cfg):
     return night
 
 
-# --- one tick ----------------------------------------------------------------------
+# --- writes that didn't finish, and cancelling ----------------------------------------
 
-def recover():
-    """After a restart: a start that was being sent is unconfirmed (never resent,
-    never owned); an off that was being sent is tried again after a fresh read."""
+def _partner(on):
+    """The off paired with start ``on``, fresh from the database."""
+    return A.objects.filter(pair=on).first()
+
+
+def _settle(a, reason):
+    """``a`` was being sent when something went wrong. A start may have
+    happened: it's unconfirmed, never resent or owned. An off is tried again
+    after a fresh read (ownership kept)."""
+    if a.kind == A.ON:
+        _end(a, A.UNCONFIRMED, reason)
+        off = _partner(a)
+        if off is not None and off.state in A.PENDING:
+            _end(off, A.NOT_NEEDED, "start_unconfirmed")
+    else:
+        a.state, a.reason, a.next_try = A.RETRY, reason, None
+        a.save(update_fields=["state", "reason", "next_try"])
+
+
+def recover(reason="restarted"):
+    """Settle writes left in flight: at startup (``restarted``) and at the start
+    of every tick (``interrupted``; one worker, so nothing else is mid-write)."""
     n = 0
-    for a in A.objects.filter(state=A.ATTEMPTING, night__finished=False).select_related("partner"):
-        if a.kind == A.ON:
-            a.state, a.reason = A.UNCONFIRMED, "restarted"
-            a.save(update_fields=["state", "reason"])
-            off = getattr(a, "partner", None)
-            if off is not None and off.state in A.PENDING:
-                _end(off, A.NOT_NEEDED, "start_unconfirmed")
-        else:
-            a.state, a.reason = A.RETRY, "restarted"
-            a.save(update_fields=["state", "reason"])
+    for a in A.objects.filter(state=A.ATTEMPTING, night__finished=False):
+        _settle(a, reason)
         n += 1
     return n
 
 
+def cancel_starts(reason, nights=None):
+    """End every start still to come (durably: turning the routine back on later
+    doesn't bring them back). Offs for lights it has on now stay."""
+    qs = A.objects.filter(kind=A.ON, state__in=A.PENDING, night__finished=False)
+    if nights is not None:
+        qs = qs.filter(night__in=nights)
+    n = 0
+    for a in qs:
+        _end(a, A.CANCELLED, reason)
+        off = _partner(a)
+        if off is not None and off.state in A.PENDING:
+            _end(off, A.NOT_NEEDED, reason)
+        n += 1
+    return n
+
+
+# --- one tick ----------------------------------------------------------------------
+
 def tick(now=None):
-    """Do whatever is due. Returns a short dict of what it saw (for logs/tests)."""
-    now = now or clock.now()
+    """Do whatever is due. Returns a short dict of what it saw (for logs/tests).
+    ``now`` is when the tick started; time spent in the tick is added to it."""
+    start, t0 = now or clock.now(), elapsed()
+
+    def clock_now():
+        return start + timedelta(seconds=max(0.0, elapsed() - t0))
+
+    n = recover("interrupted")
+    if n:
+        log.warning("presence lighting: %d write(s) were interrupted", n)
     cfg = LightsConfig.get()
     out = {"tz": None, "occupancy": None, "night": None}
     try:
@@ -113,48 +169,15 @@ def tick(now=None):
         tz = None
         out["tz"] = exc.reason
     if tz is not None:
-        night = ensure_plan(now, tz, cfg)
+        night = ensure_plan(start, tz, cfg)
         out["night"] = night.evening.isoformat() if night else None
     for night in NightPlan.objects.filter(finished=False).order_by("evening"):
-        out["occupancy"] = _run_night(night, now, cfg)
+        out["occupancy"] = _run_night(night, clock_now, tz is not None)
     return out
 
 
 def _pending(night):
     return night.actions.filter(state__in=A.PENDING)
-
-
-def _run_night(night, now, cfg):
-    _expire(night, now)
-    pending = list(_pending(night))
-    if not pending:
-        _finish_if_done(night, now)
-        return None
-    ids = {house.OCCUPANCY, house.AWAY_FLAG, house.SUN} | {a.entity_id for a in pending}
-    try:
-        states = house.read(ids)
-    except house.HADown as exc:
-        if night.ha_down_since is None:
-            night.ha_down_since = now
-            night.save(update_fields=["ha_down_since"])
-            log.warning("presence lighting: Home Assistant isn't answering: %s", exc)
-        return "ha_down"
-    # With the built-in steps nothing keeps the select right, so nothing new
-    # turns on; anything it still owns (the backend changed tonight) still goes off.
-    occ = "builtin" if builtin_backend() else house.occupancy(states)
-    if night.ha_down_since is not None:
-        night.ha_down_since = None
-        night.save(update_fields=["ha_down_since"])
-    if occ != night.occupancy:
-        _transition(night, occ, now)
-    allowed = _Lazy(house.approved)
-    for a in night.actions.filter(state__in=A.PENDING, due__lte=now).order_by("due", "kind", "id"):
-        if a.kind == A.ON:
-            _start(night, a, now, cfg, occ, states, allowed)
-        elif a.next_try is None or a.next_try <= now:
-            _stop(night, a, now, occ, states)
-    _finish_if_done(night, now)
-    return occ
 
 
 class _Lazy:
@@ -167,6 +190,54 @@ class _Lazy:
         return self.value
 
 
+class _Tick:
+    """What one night's tick shares: the clock, the zone check, the allowed lights."""
+
+    def __init__(self, night, now, tz_ok):
+        self.night, self.now, self.tz_ok = night, now, tz_ok
+        self.allowed_on = _Lazy(house.approved)
+        self.allowed_off = _Lazy(lambda: house.allowed("turn_off"))
+
+
+def _run_night(night, clock_now, tz_ok):
+    now = clock_now()
+    _expire(night, now)
+    pending = list(_pending(night))
+    if not pending:
+        _finish_if_done(night, now)
+        return None
+    ids = {house.OCCUPANCY, house.AWAY_FLAG, house.SUN} | {a.entity_id for a in pending}
+    try:
+        states = house.read(ids)
+    except house.HADown as exc:
+        _down(night, now, exc)
+        return "ha_down"
+    occ = house.occupancy(states)
+    if night.ha_down_since is not None:
+        night.ha_down_since = None
+        night.save(update_fields=["ha_down_since"])
+    if occ != night.occupancy:
+        _transition(night, occ, now)
+    t = _Tick(night, clock_now, tz_ok)
+    due = list(night.actions.filter(state__in=A.PENDING, due__lte=now))
+    due.sort(key=lambda a: (a.kind != A.OFF, a.due, a.id))  # cleanup first
+    for a in due:
+        a.refresh_from_db()
+        if a.state not in A.PENDING:
+            continue
+        if a.kind == A.OFF and a.next_try is not None and a.next_try > clock_now():
+            continue
+        try:
+            (_stop if a.kind == A.OFF else _start)(t, a)
+        except Exception:  # noqa: BLE001 - settle it now, not at the next restart
+            log.exception("presence lighting: %s failed", a.action_id)
+            a.refresh_from_db()
+            if a.state == A.ATTEMPTING:
+                _settle(a, "interrupted")
+    _finish_if_done(night, clock_now())
+    return night.occupancy
+
+
 def _end(a, state, reason="", now=None):
     a.state, a.reason = state, reason
     fields = ["state", "reason"]
@@ -176,19 +247,43 @@ def _end(a, state, reason="", now=None):
     a.save(update_fields=fields)
 
 
+def _miss(night, now, reason="missed"):
+    """Starts whose time came while it couldn't run expire (never made up later)."""
+    for a in _pending(night).filter(kind=A.ON, due__lte=now):
+        _end(a, A.EXPIRED, reason)
+        off = _partner(a)
+        if off is not None and off.state in A.PENDING:
+            _end(off, A.NOT_NEEDED, "start_missed")
+
+
+def _down(night, now, exc):
+    if night.ha_down_since is None:
+        night.ha_down_since = now
+        night.save(update_fields=["ha_down_since"])
+        log.warning("presence lighting: Home Assistant isn't answering: %s", exc)
+    _miss(night, now)
+
+
+def _give_up(a, now):
+    """02:00: an off still owed is unconfirmed (blocked, if the hub refused it)."""
+    if a.reason == "not_allowed":
+        return _end(a, A.BLOCKED, "not_allowed", now)
+    return _end(a, A.UNCONFIRMED, "deadline", now)
+
+
 def _expire(night, now):
-    """Starts that missed their few minutes expire (never made up later); offs
-    still owed after 02:00 are unconfirmed."""
-    for a in _pending(night).filter(kind=A.ON, expires__lt=now):
+    """Starts that missed their few minutes expire; offs still owed after 02:00
+    are unconfirmed."""
+    for a in _pending(night).filter(kind=A.ON, expires__lte=now):
         _end(a, A.EXPIRED, a.reason or "missed")
-        off = getattr(a, "partner", None)
+        off = _partner(a)
         if off is not None and off.state in A.PENDING:
             _end(off, A.NOT_NEEDED, "start_missed")
     if now >= night.off_cutoff:
-        for a in _pending(night).filter(kind=A.OFF):
+        for a in _pending(night).filter(kind=A.OFF).select_related("pair"):
             on = a.pair
             if on is not None and on.state == A.OWNED:
-                _end(a, A.UNCONFIRMED, "deadline", now)
+                _give_up(a, now)
             else:
                 _end(a, A.NOT_NEEDED, "")
 
@@ -199,11 +294,20 @@ def _finish_if_done(night, now):
         night.save(update_fields=["finished"])
 
 
+def _evening_begun(night, now):
+    first = night.actions.filter(kind=A.ON).order_by("due").values_list("due", flat=True).first()
+    return first is not None and first <= now
+
+
 def _transition(night, occ, now):
     old = night.occupancy
     log.info("presence lighting: occupancy %s -> %s", old or "(first reading)", occ)
     night.occupancy, night.occupancy_since = occ, now
     night.save(update_fields=["occupancy", "occupancy_since"])
+    if occ in ("home", "preheat") and old in ("away", "paused") and _evening_begun(night, now):
+        # The lodge stopped being away tonight: the rest of tonight is cancelled,
+        # even if it's away again later.
+        cancel_starts(occ, nights=[night])
     owned_offs = night.actions.filter(kind=A.OFF, state__in=A.PENDING, pair__state=A.OWNED)
     if occ == "home":
         # People are there: let go of everything, no writes.
@@ -215,37 +319,61 @@ def _transition(night, occ, now):
         owned_offs.filter(due__gt=now).update(due=now)
 
 
-def _start(night, a, now, cfg, occ, states, allowed):
-    if now > a.expires:
-        return _end(a, A.EXPIRED, "missed")
-    off = getattr(a, "partner", None)
+def _look(t, a):
+    """Read the lodge mode, the sun and ``a``'s light again right before a write,
+    and apply a mode change first (it may end ``a``). Raises HADown."""
+    states = house.read({house.OCCUPANCY, house.AWAY_FLAG, house.SUN, a.entity_id})
+    occ = house.occupancy(states)
+    if occ != t.night.occupancy:
+        _transition(t.night, occ, t.now())
+    a.refresh_from_db()
+    return occ, states
+
+
+def _start_by(night, a, off):
+    """A start must go out before this: its few minutes, its slot's end, 01:00."""
+    limit = min(a.expires, night.start_cutoff)
+    return min(limit, off.due) if off is not None else limit
+
+
+def _start(t, a):
+    night = t.night
+    off = _partner(a)
 
     def no(state, reason):
         _end(a, state, reason)
         if off is not None and off.state in A.PENDING:
             _end(off, A.NOT_NEEDED, reason)
 
-    if not cfg.enabled:
+    if t.now() >= _start_by(night, a, off):
+        return no(A.EXPIRED, a.reason or "missed")
+    if not t.tz_ok:
+        return no(A.CANCELLED, "tz")
+    if not LightsConfig.get().enabled:
         return no(A.CANCELLED, "turned_off")
-    if occ != "away":
-        return no(A.CANCELLED, occ)
+    if builtin_backend():
+        return no(A.CANCELLED, "builtin")
     if a.entity_id in night.relinquished:
         return no(A.LEFT_ALONE, "changed")
+    ok = t.allowed_on()
+    if ok is None:
+        # The hub can't say which lights are allowed: this start is missed.
+        return no(A.EXPIRED, "grants_unknown")
+    if a.entity_id not in ok:
+        return no(A.FAILED, "not_allowed")
+    try:
+        occ, states = _look(t, a)
+    except house.HADown as exc:
+        return _down(night, t.now(), exc)
+    if a.state not in A.PENDING:
+        return None  # the mode change cancelled it
+    if occ != "away":
+        return no(A.CANCELLED, occ)
     sun = house.sun_down(states)
     if sun is None:
         return no(A.SKIPPED, "sun_unknown")
     if not sun:
         return no(A.SKIPPED, "still_light")
-    ok = allowed()
-    if ok is None:
-        # The hub can't say which lights are allowed right now: wait (it
-        # expires after a few minutes rather than going late).
-        if a.reason != "grants_unknown":
-            a.reason = "grants_unknown"
-            a.save(update_fields=["reason"])
-        return None
-    if a.entity_id not in ok:
-        return no(A.FAILED, "not_allowed")
     st = states.get(a.entity_id)
     if st is None or st.get("state") in DEAD:
         return no(A.FAILED, "unavailable")
@@ -253,6 +381,9 @@ def _start(night, a, now, cfg, occ, states, allowed):
         return no(A.FAILED, "group")
     if st.get("state") != "off":
         return no(A.LEFT_ALONE, "already_on")
+    now = t.now()
+    if now >= _start_by(night, a, off):
+        return no(A.EXPIRED, "missed")
     dim = house.dimmable(st)
     data = {"brightness_pct": a.pct} if (a.pct and dim) else None
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
@@ -270,7 +401,7 @@ def _start(night, a, now, cfg, occ, states, allowed):
     if back is None or not house.matches_on(back, a.pct, dim):
         return no(A.UNCONFIRMED, "not_confirmed")
     a.fingerprint = house.fingerprint(back, set_brightness=bool(data))
-    a.state, a.reason, a.done_at = A.OWNED, "", now
+    a.state, a.reason, a.done_at = A.OWNED, "", t.now()
     a.save(update_fields=["fingerprint", "state", "reason", "done_at"])
     return None
 
@@ -288,14 +419,28 @@ def _retry(a, now, reason, err=""):
     a.save(update_fields=["state", "reason", "next_try", "last_error"])
 
 
-def _stop(night, a, now, occ, states):
-    on = a.pair
+def _stop(t, a):
+    night = t.night
+    on = A.objects.filter(pk=a.pair_id).first() if a.pair_id else None
     if on is None or on.state != A.OWNED:
+        return _end(a, A.NOT_NEEDED, "")
+    if t.now() >= night.off_cutoff:
+        return _give_up(a, t.now())
+    try:
+        occ, states = _look(t, a)
+    except house.HADown as exc:
+        _down(night, t.now(), exc)
+        return _retry(a, t.now(), "ha_down", str(exc))
+    if a.state not in A.PENDING:
+        return None  # the mode change settled it (Home lets go)
+    on.refresh_from_db()
+    if on.state != A.OWNED:
         return _end(a, A.NOT_NEEDED, "")
     if occ == "home":
         _end(on, A.RELEASED, "home")
         return _end(a, A.RELEASED, "home")
-    st = (states or {}).get(a.entity_id)
+    now = t.now()
+    st = states.get(a.entity_id)
     if st is None or st.get("state") in DEAD:
         # Can't see it: keep ownership and look again shortly (until 02:00).
         return _retry(a, now, "unreadable")
@@ -305,17 +450,24 @@ def _stop(night, a, now, occ, states):
         return _end(a, A.DONE, "already_off", now)
     if house.changed(on.fingerprint, st):
         return _relinquish(night, on, a, now)
+    ok = t.allowed_off()
+    if ok is not None and a.entity_id not in ok:
+        # The admin removed the pick: never send it; try again while it still has it.
+        return _retry(a, now, "not_allowed")
+    now = t.now()
+    if now >= night.off_cutoff:
+        return _give_up(a, now)
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
     a.save(update_fields=["state", "attempted_at", "tries"])
     outcome, err = house.call("turn_off", a.entity_id)
     if outcome == "denied":
-        a.last_error = (err or "")[:200]
-        a.save(update_fields=["last_error"])
-        return _end(a, A.BLOCKED, "not_allowed", now)
+        a.tries -= 1  # nothing was sent
+        a.save(update_fields=["tries"])
+        return _retry(a, t.now(), "not_allowed", err)
     if outcome != "ok":
-        return _retry(a, now, "no_reply", err)
+        return _retry(a, t.now(), "no_reply", err)
     back = house.read_back(a.entity_id, lambda s: s.get("state") == "off")
     if back is not None and back.get("state") == "off":
         _end(on, A.DONE, "")
-        return _end(a, A.DONE, "", now)
-    return _retry(a, now, "not_confirmed")
+        return _end(a, A.DONE, "", t.now())
+    return _retry(a, t.now(), "not_confirmed")

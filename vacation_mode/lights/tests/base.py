@@ -91,6 +91,7 @@ class FakeHA:
         self.down = False     # reads and writes fail as if HA (or the broker) were down
         self.ignore = set()   # lights that accept a write but don't change
         self.lose_reply = set()  # lights whose write happens but the reply is lost
+        self.after_write = []  # fn(service, entity_id) run after each light write reaches HA
         broker.on("ha.get_entity_states", self._read)
         broker.on("ha.call_service", self._call)
 
@@ -181,6 +182,9 @@ class FakeHA:
                         attrs[key] = None
             s["last_updated"] = s["last_reported"] = stamp()
             s["context"] = {"id": uuid.uuid4().hex, "parent_id": None, "user_id": HUB_USER}
+        for t in targets:
+            for fn in list(self.after_write):
+                fn(svc, t)
         if any(t in self.lose_reply for t in targets):
             raise FakeBroker.Error("ha_error", "timed out waiting for Home Assistant", 504)
         return [True, None]
@@ -213,6 +217,9 @@ class LightsSetup:
         for eid in DEFAULT_LIGHTS:
             self.ha.light(eid)
         self._patch("vacation_mode.lights.house.sleep", lambda s: None)
+        # Time inside a tick: tests move it on (a slow write) with self.slow(seconds).
+        self.elapsed = 0.0
+        self._patch("vacation_mode.lights.engine.elapsed", lambda: self.elapsed)
         self._patch("vacation_mode.config.modes_url", lambda: self.modes_url)
         self.zone_mock = self._patch("vacation_mode.lights.clock.zone", lambda: self._zone())
 
@@ -238,6 +245,12 @@ class LightsSetup:
         def fail(p):
             raise FakeBroker.Error("internal", "can't read the grants", 500)
         self.broker.on("ha.targets", fail)
+
+    def slow(self, seconds):
+        """Each light write takes ``seconds`` of the tick's time."""
+        def later(svc, eid):
+            self.elapsed += seconds
+        self.ha.after_write.append(later)
 
     def enable(self, slots=None):
         from vacation_mode.models import LightsConfig

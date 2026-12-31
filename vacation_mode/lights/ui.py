@@ -26,7 +26,8 @@ PALETTE = ("#f2a65a", "#5ba4e6", "#8b8cf6", "#4cc38a", "#e879a6", "#2dd4bf", "#f
 CHART_FROM = 17 * 60   # 5 PM
 CHART_TO = 25 * 60     # 1 AM
 SUB = ("Turns lights on and off in the evening so the lodge looks like someone’s there. "
-       "Runs only while the lodge is away; stops at Preheat or Home.")
+       "Runs only while the lodge is away; stops when the lodge is opened or starts warming up "
+       "for an arrival.")
 # The user-facing word for a slot, for the templates (one place to rename it).
 WORDS = {"slot_word": "slot", "slot_words": "slots"}
 NAMES_TTL = 600
@@ -75,32 +76,37 @@ def join_names(names):
 
 
 def light_names(entity_ids, states=None):
-    """{entity_id: friendly name}. Names are cached for a few minutes; a light HA
-    doesn't answer for gets a name made from its id."""
+    """{entity_id: friendly name}. Names are refreshed every few minutes; while
+    Home Assistant doesn't answer, the last names it gave are kept (so a light
+    keeps the same name on every line of the card). A light it never named gets
+    a name made from its id."""
     ids = sorted(set(entity_ids))
     now = _time.monotonic()
     with _names_lock:
         fresh = now - _names["at"] < NAMES_TTL
-        known = dict(_names["map"]) if fresh else {}
+        known = dict(_names["map"])
+    given = {}
     for eid, st in (states or {}).items():
         name = ((st or {}).get("attributes") or {}).get("friendly_name")
         if name:
-            known[eid] = name
-    missing = [e for e in ids if e not in known]
-    if missing:
+            given[eid] = name
+    ask = [e for e in ids if e not in given and (not fresh or e not in known)]
+    answered = False
+    if ask:
         try:
-            got = house.read(missing)
+            got = house.read(ask)
+            answered = True
         except (house.HADown, PermissionDenied):
             got = {}
         for eid, st in got.items():
             name = ((st or {}).get("attributes") or {}).get("friendly_name")
             if name:
-                known[eid] = name
+                given[eid] = name
+    known.update(given)
     with _names_lock:
-        if not fresh:
-            _names["map"] = {}
+        if answered and not fresh:
             _names["at"] = now
-        _names["map"].update(known)
+        _names["map"].update(given)
     return {e: known.get(e) or humanize(e) for e in ids}
 
 
@@ -113,26 +119,31 @@ def reset_names():
 
 def light_options():
     """``{"approved": set | None, "lights": [{"entity_id", "name", "area", "dimmable"}],
-    "states": {...}}``: the allowed leaf lights (groups left out), sorted by area
-    then name. ``approved`` None means the hub couldn't say."""
+    "states": {...}, "unread": bool}``: the allowed leaf lights Home Assistant
+    knows (groups, and lights it has no state for, left out), sorted by area then
+    name. ``approved`` None means the hub couldn't say; ``unread`` that Home
+    Assistant didn't answer, so nothing can be offered."""
     approved = house.approved()
-    out = {"approved": approved, "lights": [], "states": {}, "groups": set()}
+    out = {"approved": approved, "lights": [], "states": {}, "groups": set(), "unread": False}
     if not approved:
         return out
     try:
         states = house.read(approved)
     except (house.HADown, PermissionDenied):
-        states = {}
+        out["unread"] = True
+        return out
     out["states"] = states
     areas = _areas(approved)
     names = light_names(approved, states)
     for eid in sorted(approved):
         st = states.get(eid)
-        if st is not None and house.is_group(st):
+        if st is None:
+            continue  # Home Assistant doesn't know it (removed or renamed)
+        if house.is_group(st):
             out["groups"].add(eid)
             continue
         out["lights"].append({"entity_id": eid, "name": names[eid], "area": areas.get(eid) or "",
-                              "dimmable": house.dimmable(st) if st is not None else True})
+                              "dimmable": house.dimmable(st)})
     out["lights"].sort(key=lambda li: (li["area"] == "", li["area"].casefold(), li["name"].casefold()))
     return out
 
@@ -369,15 +380,15 @@ def slot_from_form(data, sid):
     return slot
 
 
-def keep_allowed(slot, current=None):
-    """Drop lights the admin hasn't allowed from a posted slot, except ones the
-    saved slot already has (they show as lost until the admin allows them
-    again). The editor only offers allowed lights; this stops a crafted post."""
-    approved = house.approved()
-    if approved is None:
-        return slot
-    keep = set(approved) | {li.get("entity_id") for li in (current or {}).get("lights") or ()
-                            if isinstance(li, dict)}
+def keep_allowed(slot, current=None, opts=None):
+    """A posted slot's lights, limited to what the editor may offer: allowed,
+    single lights (not groups) that Home Assistant knows. Lights the saved slot
+    already has are kept (they show as lost until the admin allows them again).
+    When the hub or Home Assistant can't say, nothing new is added. The editor
+    only offers these; this stops a crafted or stale post."""
+    opts = opts if opts is not None else light_options()
+    keep = {li.get("entity_id") for li in (current or {}).get("lights") or () if isinstance(li, dict)}
+    keep |= {li["entity_id"] for li in opts["lights"]}
     return dict(slot, lights=[li for li in slot["lights"] if li["entity_id"] in keep])
 
 
@@ -427,7 +438,7 @@ def editor(slot, slots, is_new, problems=None, opts=None):
             light_err.setdefault(p["light"], []).append(problem_text(p, names, draft))
     groups = []
     rows = list(opts["lights"]) + [{"entity_id": e, "name": names.get(e) or humanize(e), "area": "",
-                                     "dimmable": True, "lost": True} for e in extra]
+                                     "dimmable": True, "lost": e not in (approved or ())} for e in extra]
     for li in rows:
         eid = li["entity_id"]
         lost = bool(li.get("lost"))
@@ -490,22 +501,29 @@ def _note(tone, text, link=None, href=None, top=False):
 def _may_be_on_text(item, names):
     n = names.get(item["entity_id"])
     if item["why"] == "start_unconfirmed":
-        return (f"{n} didn’t confirm it turned on, so it may be on. "
-                "The routine won’t turn it off; check it in Home Assistant.")
+        return (f"{n} didn’t confirm it turned on. It may be on, and the routine won’t turn it off. "
+                "Check it in Home Assistant.")
     if item["why"] == A.BLOCKED:
         return f"{n} couldn’t be turned off because it isn’t allowed any more. It may still be on."
     return f"Couldn’t confirm {n} turned off. Tried until 2:00 AM. Check it in Home Assistant."
+
+
+def _blocked_off_text(n):
+    return (f"{n} can’t be turned off because it isn’t allowed any more. "
+            "It keeps trying until 2:00 AM.")
 
 
 _SKIP_WORDS = {
     "still_light": "Still light out",
     "sun_unknown": "Couldn’t tell whether it’s dark yet",
     "missed": "Its time passed while it couldn’t run",
+    "grants_unknown": "Couldn’t read the lights it may use",
     "turned_off": "Presence lighting was turned off",
     "paused": "Paused: the lodge mode wasn’t known",
-    "home": "The lodge was Home",
-    "preheat": "Cancelled for Preheat",
+    "home": "The lodge was open",
+    "preheat": "Cancelled for an arrival",
     "builtin": "Can’t run with the built-in steps",
+    "tz": "The hub’s time zone wasn’t known",
     "not_allowed": "No lights it’s allowed to use",
     "unavailable": "Its lights weren’t available",
     "group": "Light groups are skipped",
@@ -532,11 +550,13 @@ def _row(s, names, tz, relinq):
         elif li["reason"] == "not_allowed":
             flags.append(_note("wn", f"{n} isn’t allowed any more.", "Choose lights", HUB_MANAGE, True))
         elif li["state"] == A.UNCONFIRMED:
-            flags.append(_note("wn", f"{n} didn’t confirm it turned on, so it may be on. "
-                                     "The routine won’t turn it off."))
+            flags.append(_note("wn", f"{n} didn’t confirm it turned on. It may be on, "
+                                     "and the routine won’t turn it off. Check it in Home Assistant."))
         elif li["off_state"] == A.BLOCKED:
             flags.append(_note("wn", f"{n} couldn’t be turned off because it isn’t allowed any more. "
                                      "It may still be on."))
+        elif li["off_state"] == A.RETRY and li.get("off_reason") == "not_allowed":
+            flags.append(_note("wn", _blocked_off_text(n), "Choose lights", HUB_MANAGE, True))
         elif li["off_state"] == A.UNCONFIRMED:
             flags.append(_note("wn", f"Couldn’t confirm {n} turned off. Tried until 2:00 AM."))
         elif li["off_state"] == A.RETRY:
@@ -554,7 +574,9 @@ def _row(s, names, tz, relinq):
         small = ", ".join(lights)
         if tag == "done" and s.get("off_at"):
             small += f" · off {clock.hm(s['off_at'], tz)}"
-        elif tag not in ("left_alone",):
+        elif tag == "changed" and s.get("ended_at"):
+            small += f" · ended {clock.hm(s['ended_at'], tz)}"
+        elif tag not in ("left_alone", "changed"):
             small += f" · off about {clock.hm(s['end'], tz)}"
     cls = {"done": "done", "on_now": "now", "not_confirmed": "now", "skipped": "skip",
            "left_alone": "skip", "wont_run": "skip"}.get(tag, "")
@@ -566,13 +588,19 @@ def _row(s, names, tz, relinq):
 
 TAGS = {
     "done": ("Done", "ok"), "on_now": ("On now", "go"), "planned": ("Planned", "cx"),
-    "skipped": ("Skipped", "cx"), "left_alone": ("Left alone", "cx"),
+    "skipped": ("Skipped", "cx"), "left_alone": ("Left alone", "cx"), "changed": ("Changed", "cx"),
     "not_confirmed": ("Not confirmed", "wn"), "wont_run": ("Won’t run", "wn"),
 }
 
 
+def _is_are(n):
+    return "is" if n == 1 else "are"
+
+
 def card(now=None):
-    """The Presence lighting card's content."""
+    """The Presence lighting card's content. Warnings about lights that may
+    still be on (or that it still has to turn off) come before setup or outage
+    copy in every state."""
     now = now or clock.now()
     cfg = LightsConfig.get()
     s = status.summary(now)
@@ -582,36 +610,50 @@ def card(now=None):
     out = {"enabled": cfg.enabled, "sub": SUB, "can_toggle": True, "state": s["state"],
            "line": None, "notes": [], "on_now": [], "rows": [], "tonight": "", "foot": "",
            "edit": True, "setup": False, "hub_manage": HUB_MANAGE}
+    try:
+        tz = clock.zone()
+    except clock.TzError:
+        tz = None
+    ids = set(s["relinquished"])
+    for sl in s["slots"]:
+        ids.update(li["entity_id"] for li in sl["lights"])
+    ids.update(i["entity_id"] for i in s["may_be_on"])
+    names = light_names(ids) if ids else {}
+    may = [_note("wn", _may_be_on_text(i, names)) for i in s["may_be_on"]]
+    blocked = [_note("wn", _blocked_off_text(names[i["entity_id"]]), "Choose lights", HUB_MANAGE, True)
+               for i in s["blocked_offs"]]
+
+    def cleanup(owned=True):
+        """What it still has to turn off, and what may be on: shown first."""
+        notes = []
+        if owned and s["owned_count"]:
+            notes.append(_note("neu", f"It will still try to turn off the "
+                                      f"{plural(s['owned_count'], 'light')} it turned on tonight, on time."))
+        return notes + blocked + may
+
     if not cfg.enabled and builtin:
         out.update(can_toggle=False, edit=True)
+        out["notes"] += cleanup()
         out["notes"].append(_note("neu", "Can’t turn on: it needs the lodge’s mode service (AppDaemon), "
                                          "which keeps the lodge’s away state right. The built-in steps don’t."))
         return out
     if not cfg.enabled and approved is None:
         # Turning off always works; turning on waits until the hub says which lights it may use.
         out.update(can_toggle=False, edit=True)
-        out["notes"].append(_note("neu", UNREADABLE))
+        out["notes"] += cleanup()
+        out["notes"].append(_note("wn", UNREADABLE))
         return out
     if not cfg.enabled and approved is not None and not approved:
         out.update(can_toggle=False, edit=False, setup=True)
+        out["notes"] += cleanup()
         out["notes"].append(_note("neu", "Can’t turn on yet: no lights are set up. Choose the lights it may "
                                          "use on the app’s Manage page, then plan the evening."))
         return out
-    try:
-        tz = clock.zone()
-    except clock.TzError:
-        tz = None
-    ids = set()
-    for sl in s["slots"]:
-        ids.update(li["entity_id"] for li in sl["lights"])
-    ids.update(i["entity_id"] for i in s["may_be_on"])
-    names = light_names(ids) if ids else {}
     state = s["state"]
     if state == "done" and s.get("occupancy") in ("home", "preheat") and s["wrote"] and any(
             "released" in (li["state"], li["off_state"]) or "cancelled" in (li["state"], li["off_state"])
             for sl in s["slots"] for li in sl["lights"]):
         state = s["occupancy"]  # the night ended because the lodge stopped being away
-    may = [_note("wn", _may_be_on_text(i, names)) for i in s["may_be_on"]]
     since = s.get("occupancy_since")
 
     def line(text, small="", tone="", icon=""):
@@ -624,6 +666,7 @@ def card(now=None):
 
     if state == "tz_error":
         line("Can’t plan tonight", tone="bad", icon="x")
+        out["notes"] += cleanup()
         text = ("The hub’s time zone isn’t set, so no lights will turn on."
                 if s.get("tz_error") == "not_set" else
                 "The hub’s time zone isn’t one this app knows, so no lights will turn on.")
@@ -631,17 +674,14 @@ def card(now=None):
         return out
     if state == "off":
         line("Off", "No lights turn on in the evening.")
-        if s["owned_count"]:
-            out["notes"].append(_note("neu", f"It will still try to turn off the "
-                                             f"{plural(s['owned_count'], 'light')} it turned on tonight, on time."))
-        out["notes"] += may
+        out["notes"] += cleanup()
         out["foot"] = plan_span_text(slots) if not plan.validate(slots) else ""
         return out
-    if state == "builtin" or (state in ("away", "waiting") and s.get("occupancy") == "builtin"):
+    if state == "builtin" or (state in ("away", "waiting", "paused") and builtin):
         line("Can’t run with the built-in steps", tone="warn", icon="warn")
+        out["notes"] += cleanup()
         out["notes"].append(_note("wn", "It needs the lodge’s mode service (AppDaemon), which keeps the "
                                         "lodge’s away state right, so no lights turn on."))
-        out["notes"] += may
         return out
     if state == "no_plan":
         if s["problems"]:
@@ -658,53 +698,70 @@ def card(now=None):
         return out
     if state == "ha_down":
         line("Can’t reach the lights", tone="warn", icon="warn")
-        at = f" since {clock.hm(s['ha_down_since'], tz)}" if s.get("ha_down_since") else ""
-        text = (f"Home Assistant isn’t answering{at}, so lights can’t be turned on or off. It keeps trying.")
+        down = s.get("ha_down_since")
+        head = (f"Home Assistant hasn’t answered since {clock.hm(down, tz)}" if down
+                else "Home Assistant isn’t answering")
+        off_by = s.get("off_cutoff")
+        keeps = ("It keeps trying." if off_by is None or now < off_by
+                 else f"It stopped trying at {clock.hm(off_by, tz)}.")
+        text = f"{head}, so lights can’t be turned on or off. {keeps}"
         maybe = [names[i["entity_id"]] for i in s["on_now"]] + [names[i["entity_id"]] for i in s["may_be_on"]]
         if maybe:
             text += f" {join_names(dict.fromkeys(maybe))} may still be on."
         out["notes"].append(_note("wn", text))
         return out
     if state in ("home", "preheat") and not s["wrote"]:
-        line("Waiting", f"Runs only while the lodge is away. It’s {state.capitalize()} now.")
+        now_is = ("The lodge is open now." if state == "home"
+                  else "The lodge is warming up for an arrival now.")
+        line("Waiting", f"Runs only while the lodge is away. {now_is}")
+        out["notes"] += cleanup(owned=False)
         out["foot"] = plan_span_text(slots)
         return out
     if state == "home":
-        line("Stopped: lodge is Home")
-        at = f"Set to Home at {clock.hm(since, tz)}. " if since else ""
+        line("Stopped: lodge opened")
+        at = f"The lodge was opened at {clock.hm(since, tz)}. " if since else "The lodge was opened. "
         out["notes"].append(_note("neu", at + "Lights were left as they are, so anything on stays on."))
-        out["notes"] += may
+        out["notes"] += cleanup(owned=False)
         return out
     if state == "preheat":
-        line("Stopped for Preheat")
-        at = f"Preheat started at {clock.hm(since, tz)}. " if since else ""
+        line("Stopped for an arrival")
+        at = (f"The lodge started warming up for an arrival at {clock.hm(since, tz)}. " if since
+              else "The lodge started warming up for an arrival. ")
         if s["owned_count"]:
             text = (f"{at}It will try to turn off the {plural(s['owned_count'], 'light')} it had on; "
                     "the rest of tonight’s plan is cancelled.")
         else:
             text = f"{at}The rest of tonight’s plan is cancelled."
         out["notes"].append(_note("neu", text))
-        out["notes"] += may
+        out["notes"] += cleanup(owned=False)
         return out
     if state == "done":
         relinq = [names.get(e) or humanize(e) for e in s["relinquished"]]
+        used = s["lights_used"]
+        last = f" (last at {clock.hm(s['last_off_at'], tz)})" if s.get("last_off_at") else ""
         if s["may_be_on"]:
             line(f"{plural(len({i['entity_id'] for i in s['may_be_on']}), 'light')} may still be on",
                  tone="warn", icon="warn")
-            out["notes"] += may
-        elif s["lights_used"]:
+            out["notes"] += cleanup()
+            if used:
+                out["notes"].append(_note("ok", f"The {plural(used, 'light')} it confirmed off "
+                                                f"{_is_are(used)} off{last}."))
+        elif used:
             line("Done for tonight", tone="ok", icon="check")
-            last = f" (last at {clock.hm(s['last_off_at'], tz)})" if s.get("last_off_at") else ""
             if relinq:
-                out["notes"].append(_note("ok", f"The {plural(s['lights_used'], 'light')} it turned off are "
-                                                f"confirmed off{last}."))
+                out["notes"].append(_note("ok", f"The {plural(used, 'light')} it still controlled "
+                                                f"{_is_are(used)} off{last}."))
+            elif used == 1:
+                out["notes"].append(_note("ok", f"The 1 light it used is off{last}."))
             else:
-                out["notes"].append(_note("ok", f"All {plural(s['lights_used'], 'light')} it used are off{last}."))
+                out["notes"].append(_note("ok", f"All {plural(used, 'light')} it used are off{last}."))
+        elif s["wrote"]:
+            line("Done for tonight")
         else:
             line("Done for tonight", "No lights were turned on tonight.")
         if relinq:
-            out["notes"].append(_note("neu", f"{join_names(relinq)} changed outside the routine, "
-                                             "so the routine left them as they were."))
+            left = "was left as it is" if len(relinq) == 1 else "were left as they are"
+            out["notes"].append(_note("neu", f"{join_names(relinq)} changed outside the routine and {left}."))
         # Lights it may no longer use: the admin has to act, so say so after the night too.
         for sl in s["slots"]:
             out["notes"] += [f for f in _row(sl, names, tz, s["relinquished"])["flags"]

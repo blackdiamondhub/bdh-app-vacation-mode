@@ -105,19 +105,27 @@ def changed(fp, state):
     return False
 
 
+def allowed(service):
+    """Lights the admin picked for ``light.<service>``: a set, or None when the
+    hub can't say (never "all lights")."""
+    try:
+        rows = ha.allowed_targets("light", service)
+    except (BrokerError, ha.HAError, OSError) as exc:
+        log.warning("presence lighting: can't read the lights allowed for %s: %s", service, exc)
+        return None
+    if rows is None:
+        return None
+    return {r.get("entity_id") for r in rows if isinstance(r, dict)}
+
+
 def approved():
     """Lights the admin picked for both turning on and off: a set, or None when
     the hub can't say (never "all lights")."""
-    try:
-        on = ha.allowed_targets("light", "turn_on")
-        off = ha.allowed_targets("light", "turn_off")
-    except (BrokerError, ha.HAError, OSError) as exc:
-        log.warning("presence lighting: can't read the allowed lights: %s", exc)
-        return None
+    on = allowed("turn_on")
+    off = allowed("turn_off") if on is not None else None
     if on is None or off is None:
         return None
-    ids = lambda rows: {r.get("entity_id") for r in rows if isinstance(r, dict)}  # noqa: E731
-    return ids(on) & ids(off)
+    return on & off
 
 
 def call(service, entity_id, data=None):
@@ -151,7 +159,7 @@ def read_back(entity_id, check):
             sleep(CONFIRM_GAP_S)
         try:
             last = read([entity_id]).get(entity_id) or last
-        except HADown:
+        except (HADown, PermissionDenied):
             continue
         if last is not None and check(last):
             return last

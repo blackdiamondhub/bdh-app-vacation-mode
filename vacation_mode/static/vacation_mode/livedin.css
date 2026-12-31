@@ -64,7 +64,7 @@
     top: 50%; width: max(100%, 48px); height: 48px; transform: translate(-50%, -50%); }
 .li-foot { display: flex; align-items: center; justify-content: space-between; gap: 0 12px; flex-wrap: wrap; margin-top: 12px;
     color: var(--li-mut); font-size: 14px; }
-.li-foot a.lk { display: inline-flex; align-items: center; min-height: 48px; font-size: 15.5px; }
+.li-foot a.lk { display: inline-flex; align-items: center; min-height: 48px; font-size: 15.5px; margin-left: auto; }
 .li-err { color: var(--li-red2); }
 
 /* --- settings page and slot editor ---------------------------------------------- */

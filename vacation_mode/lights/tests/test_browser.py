@@ -118,8 +118,10 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.now = local(TODAY, 15)
         self._patch("vacation_mode.lights.clock.now", lambda: self.now)
         self.bm_status = dict(BM_STATUS)
+        self.bm_down = False  # the AppDaemon mode service doesn't answer
         self._patch("vacation_mode.views.bdl_client.call",
-                    lambda cmd, **kw: (self.bm_status if cmd == "status" else BM_PREVIEW, None, 200))
+                    lambda cmd, **kw: (None, "Lodge controller unreachable: timed out", 502) if self.bm_down
+                    else (self.bm_status if cmd == "status" else BM_PREVIEW, None, 200))
         self.ha.light(ONOFF)
         self.allow(*self.picks, ONOFF)
         d = self.driver
@@ -395,6 +397,41 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
                 card.find_element(By.CSS_SELECTOR, "[data-li-toggle]").click()
                 WebDriverWait(self.driver, 10).until(lambda d: not LightsConfig.get().enabled)
 
+    @override_settings(CSRF_COOKIE_NAME="bdhapp_csrf", CSRF_COOKIE_HTTPONLY=True)
+    def test_switch_works_with_the_app_runtime_csrf_cookie(self):
+        """The app runtime names its CSRF cookie differently and hides it from
+        scripts, so the switch must post the page's token. Both directions."""
+        self.evening()
+        cfg = LightsConfig.get()
+        cfg.enabled = False
+        cfg.save()
+        self.size(*FRAME)
+        self.driver.delete_cookie("csrftoken")  # left by other tests on this host
+        self.open("/vacation_mode/", "#li-slot #livedin")
+        self.assertFalse(self.driver.execute_script("return /csrftoken=/.test(document.cookie)"))
+        for want in ("true", "false"):
+            self.driver.find_element(By.CSS_SELECTOR, "#livedin [data-li-toggle]").click()
+            WebDriverWait(self.driver, 10).until(
+                lambda d: d.find_element(By.CSS_SELECTOR, "#livedin [data-li-toggle]")
+                .get_attribute("aria-checked") == want)
+            self.assertEqual(LightsConfig.get().enabled, want == "true")
+
+    def test_off_switch_stays_when_the_mode_service_is_down(self):
+        """The mode service (AppDaemon) not answering hides the mode cards, never the
+        card's switch: it can still be turned off."""
+        self.evening()
+        self.bm_down = True
+        for w, h in (FRAME, (390, 844)):
+            with self.subTest(width=w):
+                LightsConfig.objects.update(enabled=True)
+                self.size(w, h)
+                card = self.open("/vacation_mode/", "#livedin [data-li-toggle]")
+                self.assertTrue(card.is_displayed())
+                self.layout_ok(f"mode service down {w}")
+                self.shot("state_modes_down", w, h)
+                self.click(card)
+                WebDriverWait(self.driver, 10).until(lambda d: not LightsConfig.get().enabled)
+
     def placed_ok(self, w):
         """Last card in the right-hand column (after "Here now?", above Dry run); on a
         phone, after "Plan an arrival" and the other cards. Never above a main card."""
@@ -448,14 +485,18 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
 
     def test_state_ha_down(self):
         self.evening()
+        self.size(*FRAME)  # the page was open (it polls), so it has HA's names
+        self.open("/vacation_mode/", "#li-slot #livedin")
         self.ha.down = True
         self.run_until(19, 9, start=self.at(19, 3))
-        self.card_state("ha_down", "Can’t reach the lights")
+        card = self.card_state("ha_down", "Can’t reach the lights")
+        self.assertIn("Dining Room Chandelier and Kitchen Shelf Lights may still be on.", card.text)
 
     def test_state_not_confirmed_on(self):
         self.ha.ignore.add("light.dining_room_chandelier")
         self.evening()
         card = self.card_state("not_confirmed_on", "Not confirmed")
+        self.assertIn("It may be on, and the routine won’t turn it off. Check it in Home Assistant.", card.text)
         for w, h in ((1440, 900), (1024, 768)):
             self.size(w, h)
             self.open("/vacation_mode/", "#li-slot #livedin")
@@ -480,14 +521,14 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.ha.occupancy("preheat", flag="on")
         self.bm_status["occupancy"] = "preheat"
         self.run_until(19, 5, start=self.at(19, 3))
-        self.card_state("preheat", "Preheat")
+        self.card_state("preheat", "Stopped for an arrival")
 
     def test_state_home_mid_evening(self):
         self.evening()
         self.ha.occupancy("home")
         self.bm_status["occupancy"] = "home"
         self.run_until(19, 5, start=self.at(19, 3))
-        self.card_state("home", "Stopped: lodge is Home")
+        self.card_state("home", "Stopped: lodge opened")
 
     def test_state_tz(self):
         self.enable(plan.default_slots())

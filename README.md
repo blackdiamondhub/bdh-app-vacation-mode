@@ -48,10 +48,27 @@ While the lodge is away, a plan of "slots" turns lights on and off each evening 
 lodge looks like someone's there. Admins turn it on or off on the Vacation Mode page and
 edit the plan on Settings -> Presence lighting. Code name: `lights/` ("lived-in lights").
 
-- Runs only while `input_select.bdl_occupancy` is `away`. It stops at Preheat or Home and
-  turns off the lights it turned on, unless someone changed them since. "Changed" means a
-  value it set is different: the light is off, or its brightness moved by more than a few
-  steps. Timestamps never count, so a Home Assistant restart doesn't take a light from it.
+- Starts lights only while `input_select.bdl_occupancy` is `away`. What happens when that
+  changes:
+  - **Home** (people are there): the rest of the evening is cancelled and it lets go of
+    every light, with no writes. Lights it had on stay on.
+  - **Preheat** (warming up for an arrival, still empty): the rest of the evening is
+    cancelled and it turns off, right away, the lights it still controls.
+  - **Paused** (away flag off without a mode change): no new starts; lights it has on go
+    off at their slot's end.
+  - **Turned off** on the Vacation Mode page: tonight's starts are cancelled for good;
+    lights it has on go off at their slot's end.
+- It only turns off lights it still controls. A light someone changed is left as it is.
+  "Changed" is decided from values only: the light is off when it should be on, or its
+  brightness moved by more than a few steps. `unavailable`/`unknown` and timestamps never
+  count, so a Home Assistant restart doesn't take a light from it. A change that keeps the
+  same values (e.g. off and on again at the same brightness) can't be seen.
+- A turn-off that fails (Home Assistant down, a refused call) is retried until 02:00. A
+  write it can't confirm is checked again on the next ticks. If Home Assistant or the hub
+  is down until after 02:00, or a write never confirms, a light can be left on; the card
+  says which.
+- Tonight's plan and each light's state are kept in the app's database (`/data`), so an
+  app restart or update picks up where it was.
 - Needs the bdl_modes AppDaemon service (`modes_url` set). The built-in steps only write
   the away flag, not `input_select.bdl_occupancy`, so with them nothing turns on.
 - The plan is made once per evening in lodge time (the hub's time zone). Slots that would
@@ -62,9 +79,20 @@ edit the plan on Settings -> Presence lighting. Code name: `lights/` ("lived-in 
   off always works. With no time zone set (or a zone the runtime doesn't know) it plans
   nothing; the app ships `tzdata` so slim images know every zone.
 
-Rollout at Sun Peaks: approve the upgrade (new permissions), open Manage and save the
-fixed grants with no lights picked, check both mode paths still work, then pick the
-lights and check the suggested plan's slots.
+Rollout (beta, Sun Peaks only):
+
+1. Install the beta at Sun Peaks and approve the upgrade (the permissions changed).
+2. Open Settings -> Apps -> Vacation Mode -> Manage and Save with no lights picked. This
+   replaces the old broad `ha.call` grants with the exact ones the mode steps use.
+3. Check both mode paths still work: a dry run of Away and of Plan an arrival.
+4. Pick the lights on Manage, then check the suggested plan's slots on Settings ->
+   Presence lighting.
+5. Turn it on before an away night and watch that night: each slot's lights go on and off
+   on time (the card and the app log), and everything it turned on is off by morning.
+   Promote only after that night is clean.
+
+CI also checks the built image (`ci/load_check.sh`): its time zones, and a slot run end to
+end under the app's memory limit with peak memory reported in the job summary.
 
 ## Development
 
