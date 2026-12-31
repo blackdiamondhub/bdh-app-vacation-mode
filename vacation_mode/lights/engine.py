@@ -49,15 +49,20 @@ restart picks up where it left off without replaying a start:
   from how long a confirmation takes, and a confirmation still waiting for its
   reply never holds up a write (the next one is just skipped until it answers).
   A read that fails fast never turns an overdue retry into a busy loop: it waits
-  :data:`RETRY_AFTER` (in the last pass, :data:`FINAL_RETRY`).
+  :data:`RETRY_AFTER` (in the last pass, :data:`FINAL_RETRY`). An off has had
+  its last pass only once its write was actually sent in it (judged when it's
+  sent); a refusal at the hub sends nothing and doesn't count.
 * A light gets at most one write per tick, even when the reply to its off
   didn't come back. When one slot ends and a later one starts on the same light
-  in the same tick, only the later slot's ON is written (no OFF, no flicker);
-  the earlier slot's off is done as handed over, unless the light was changed
-  by hand, which lets it go as usual.
+  in the same tick (a retry of an earlier off included, worked out before any
+  off goes), only the later slot's ON is written (no OFF, no flicker), unless
+  the light was changed by hand, which lets it go as usual. The earlier slot's
+  off is done as handed over only once that ON is confirmed, in the same save;
+  if the ON is refused, not confirmed or a restart cuts in, the off is still
+  owed and goes if the light is as either slot left it.
 * A light shared by two slots: when the later slot reads it off and turns it
   on, the earlier slot's off is done. An off is never sent while a later slot
-  has the light.
+  owns the light.
 * Turning off what it owns goes on while paused, for an arrival, with the time
   zone lost and after the routine is turned off, and is retried until 02:00,
   including while the hub refuses it (a removed pick): it's never sent while
@@ -435,11 +440,12 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
 
 
 def _handovers(night, now):
-    """Lights with a slot ending and a later slot starting in this tick. Each
-    light gets one write a tick, so its end state is written: the later slot's
-    ON, no OFF (no flicker). The OFF is held back for the start; if the start
-    doesn't take it over, the OFF goes in the tick's second sweep."""
-    offs = night.actions.filter(kind=A.OFF, state__in=A.PENDING, due__lte=now, tries=0,
+    """Lights with a slot ending and a later slot starting in this tick, worked
+    out before any off goes (a retry of an earlier off that didn't take effect
+    too). Each light gets one write a tick, so its end state is written: the
+    later slot's ON, no OFF (no flicker). The OFF is held back for the start; if
+    the start doesn't take it over, the OFF goes in the tick's second sweep."""
+    offs = night.actions.filter(kind=A.OFF, state__in=A.PENDING, due__lte=now,
                                 pair__state=A.OWNED).select_related("pair")
     starts = night.actions.filter(kind=A.ON, state__in=A.PENDING, due__lte=now)
     return {off.entity_id for off in offs
@@ -465,14 +471,13 @@ def _one(t, a):
         a.refresh_from_db()
         if a.state == A.ATTEMPTING:
             _settle(a, "interrupted")
-    if final:
-        # Its last pass counts once its write went out in it. Held back by the
-        # one-write rule: it's still owed (the next tick, right away). Looked at
-        # but couldn't be sent (a read or the hub failed): tried again shortly.
-        if a.entity_id in t.written and not held:
-            _final_seen.setdefault(t.night.pk, set()).add(a.pk)
-        elif not held:
-            _final_checked.setdefault(t.night.pk, {})[a.pk] = t.now()
+    wrote = a.entity_id in t.written and not held
+    if a.kind == A.OFF and not held and not wrote and t.final():
+        # Looked at in the last pass but nothing was sent (a read failed, the hub
+        # refused it): tried again shortly. (A write that went out in it is
+        # counted where it's sent, :func:`_stop`; one held back by the one-write
+        # rule, or sent just before the pass, stays owed: the next tick, right away.)
+        _final_checked.setdefault(t.night.pk, {})[a.pk] = t.now()
 
 
 def _offs(t, now, skip=()):
@@ -715,9 +720,11 @@ def _start(t, a):
     if house.is_group(st):
         return no(A.FAILED, "group")
     prev = _taking_over(night, a)
+    if prev is not None and st.get("state") == "off" and prev[1].tries:
+        prev = None  # the earlier slot's off took effect: an ordinary start
     if prev is not None:
-        # An earlier slot still has this light and its off hasn't gone out: one
-        # write, this slot's ON, unless someone changed the light meanwhile.
+        # An earlier slot still has this light on (its off hasn't gone, or didn't
+        # take effect): one write, this slot's ON, unless someone changed it.
         p_on, p_off = prev
         if st.get("state") == "off" or house.changed(p_on.fingerprint, st):
             _relinquish(night, p_on, p_off, t.now())
@@ -731,10 +738,8 @@ def _start(t, a):
         return no(A.EXPIRED, "missed")
     if a.entity_id in t.written:
         return None  # one write per light per tick: the next tick reads it again
-    if prev is not None:
-        # Handed over before the write, so the earlier slot never turns it off.
-        _end(prev[0], A.DONE, "")
-        _end(prev[1], A.DONE, "handed_over", now)
+    # In a handover the earlier slot keeps its off duty until this ON is
+    # confirmed (a refusal, no reply or a restart in between leaves it owed).
     dim = house.dimmable(st)
     data = {"brightness_pct": a.pct} if (a.pct and dim) else None
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
@@ -742,6 +747,7 @@ def _start(t, a):
     t.written.add(a.entity_id)
     outcome, err = house.call("turn_on", a.entity_id, data)
     if outcome == "denied":
+        t.written.discard(a.entity_id)  # nothing was sent
         a.last_error = (err or "")[:200]
         a.save(update_fields=["last_error"])
         return no(A.FAILED, "not_allowed")
@@ -754,13 +760,18 @@ def _start(t, a):
         return no(A.UNCONFIRMED, "not_confirmed")
     a.fingerprint = house.fingerprint(back, set_brightness=bool(data))
     a.state, a.reason, a.done_at = A.OWNED, "", t.now()
-    a.save(update_fields=["fingerprint", "state", "reason", "done_at"])
+    with transaction.atomic():
+        # Ownership moves in one save: this slot owns it, the earlier one is done.
+        a.save(update_fields=["fingerprint", "state", "reason", "done_at"])
+        if prev is not None:
+            _end(prev[0], A.DONE, "")
+            _end(prev[1], A.DONE, "handed_over", a.done_at)
     return None
 
 
 def _taking_over(night, a):
-    """An earlier slot's owned light whose off hasn't gone out: (its ON, its OFF)."""
-    off = night.actions.filter(kind=A.OFF, state__in=A.PENDING, entity_id=a.entity_id, tries=0,
+    """An earlier slot's owned light whose off is still owed: (its ON, its OFF)."""
+    off = night.actions.filter(kind=A.OFF, state__in=A.PENDING, entity_id=a.entity_id,
                                pair__state=A.OWNED, pair__due__lt=a.due).select_related("pair").first()
     return (off.pair, off) if off is not None else None
 
@@ -777,9 +788,10 @@ def _handed_over(night, a):
 
 
 def _taken_by_later(night, on):
-    """A later start on the same light that may have it on now."""
-    return night.actions.filter(kind=A.ON, entity_id=on.entity_id, due__gt=on.due,
-                                state__in=(A.ATTEMPTING, A.OWNED, A.UNCONFIRMED)).exists()
+    """A later start on the same light that may have it on now (owned first)."""
+    later = night.actions.filter(kind=A.ON, entity_id=on.entity_id, due__gt=on.due,
+                                 state__in=(A.ATTEMPTING, A.OWNED, A.UNCONFIRMED))
+    return later.filter(state=A.OWNED).first() or later.order_by("-due").first()
 
 
 def _relinquish(night, on, off, now):
@@ -835,16 +847,20 @@ def _stop(t, a):
     on.refresh_from_db()
     if on.state != A.OWNED:
         return _end(a, A.NOT_NEEDED, "")
-    if _taken_by_later(night, on):
-        # A later slot turned it on after this off went out (or has it now):
-        # the light is that slot's, so this off is never sent.
-        if a.tries:
-            _end(on, A.DONE, "")
-            return _end(a, A.DONE, "", a.attempted_at)
-        # Its off never went out, so the light was off by someone else's hand
-        # before the later slot turned it on.
-        return _relinquish(night, on, a, now)
-    if house.changed(on.fingerprint, st):
+    later = _taken_by_later(night, on)
+    if later is not None and later.state == A.OWNED:
+        # A later slot has the light (it read it off after this off went out):
+        # it's that slot's, so this off is never sent.
+        _end(on, A.DONE, "")
+        return _end(a, A.DONE, "", a.attempted_at or now)
+    if later is not None:
+        # A later slot's start on it is uncertain (no reply, not confirmed, a
+        # restart part way through a handover): this off is still owed. It goes
+        # if the light is as this slot or that start left it; anything else is
+        # someone's change, and it's let go.
+        if house.changed(on.fingerprint, st) and not house.matches_on(st, later.pct, house.dimmable(st)):
+            return _relinquish(night, on, a, now)
+    elif house.changed(on.fingerprint, st):
         return _relinquish(night, on, a, now)
     if ok is not None and a.entity_id not in ok:
         # The admin removed the pick: never send it; try again while it still has it.
@@ -865,9 +881,13 @@ def _stop(t, a):
     t.written.add(a.entity_id)
     outcome, err = house.call("turn_off", a.entity_id)
     if outcome == "denied":
-        a.tries -= 1  # nothing was sent
+        t.written.discard(a.entity_id)  # nothing was sent
+        a.tries -= 1
         a.save(update_fields=["tries"])
         return _retry(a, t.now(), "not_allowed", err)
+    if now >= night.off_cutoff - FINAL_LEAD:
+        # Sent (or maybe sent) in the last pass before 02:00: that pass is done.
+        _final_seen.setdefault(night.pk, set()).add(a.pk)
     if outcome != "ok":
         return _retry(a, t.now(), "no_reply", err)
     # Confirmed at the end of the tick (:func:`_confirm_offs`), after the other
