@@ -124,13 +124,14 @@ class UpgradeThroughTheHubTests(HaScreens):
         """Picking the group (or trying to) never lets a write reach a light that
         isn't picked: the group and any batch with it are refused before HA."""
         self.upgraded_and_saved()
-        # The hub may refuse the whole choice or drop the group; either way the
-        # group is never picked.
-        self.choose([GROUP, "light.kitchen_main_lights"])
-        self.assertNotIn(GROUP, self.picked())
-        if "light.kitchen_main_lights" not in self.picked():
-            self.choose(["light.kitchen_main_lights"])
+        self.choose(["light.kitchen_main_lights"])
         self.assertEqual(self.picked(), {"light.kitchen_main_lights"})
+        # Then try to add the group: the hub may refuse the whole choice (the
+        # light stays picked) or drop the group; either way it is never picked.
+        r = self.choose([GROUP, "light.kitchen_main_lights"])
+        said = [str(m) for m in r.context["messages"]] if r.context and "messages" in r.context else []
+        self.assertNotIn(GROUP, self.picked(), said)
+        self.assertEqual(self.picked(), {"light.kitchen_main_lights"}, said)
         self.ha.posted.clear()
         self.ha.legacy.clear()
         for svc in ("turn_on", "turn_off"):
