@@ -32,12 +32,17 @@ restart picks up where it left off without replaying a start:
   off cancels them too; turning it back on brings back the ones whose time is
   still to come (never one that's already due), but only while the lodge is
   still away and nothing else ended the night (a Home or Preheat seen while it
-  was off, by the worker or at the switch, keeps them ended).
+  was off, at any time tonight including before the first slot, by the worker
+  or at the switch, keeps them ended).
 * A tick takes no new start after :data:`TICK_BUDGET_S`; the rest goes on the
   next tick. Offs are never held back by the budget. They're confirmed together
-  with one read after every write of the tick is out, and checked again on the
-  next tick if they don't show yet, so a slow confirmation never holds up
-  another light's off.
+  with one read after every write of the tick is out, waited for at most
+  :data:`CONFIRM_LIMIT_S`, and checked again on the next tick if they don't show
+  yet. Offs whose retry came due meanwhile go before the tick ends, so a slow
+  confirmation never takes another light's last try before 02:00.
+* A light shared by two slots: when the later slot reads it off and turns it
+  on, the earlier slot's off is done. An off is never sent while a later slot
+  has the light.
 * Turning off what it owns goes on while paused, for an arrival, with the time
   zone lost and after the routine is turned off, and is retried until 02:00,
   including while the hub refuses it (a removed pick): it's never sent while
@@ -45,6 +50,7 @@ restart picks up where it left off without replaying a start:
   lets go of everything without a write.
 """
 import logging
+import threading
 import time
 from datetime import timedelta
 
@@ -64,6 +70,10 @@ RETRY_AFTER = timedelta(seconds=60)
 # few minutes. Offs go first and aren't held back by it.
 TICK_BUDGET_S = 20
 BASE_IDS = frozenset({house.OCCUPANCY, house.AWAY_FLAG, house.SUN})
+# The end-of-tick confirmation of the offs gets at most this long (a reply that
+# comes later is ignored, and the next tick reads the light again), so a slow
+# confirmation never uses up another light's last retry before 02:00.
+CONFIRM_LIMIT_S = 3.0
 DEAD = house.DEAD
 
 A = PlanAction
@@ -266,9 +276,10 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
     _expire(night, now)
     pending = list(_pending(night))
     if not pending:
-        if _revivable(night, now).exists() and _evening_begun(night, now):
-            # Turned off with slots still to come tonight: keep watching the lodge
-            # mode, so a Home or Preheat while it's off still ends the night.
+        if _revivable(night, now).exists():
+            # Turned off with slots still to come tonight (before the first one
+            # too): keep watching the lodge mode, so a Home or Preheat while it's
+            # off means they don't come back when it's turned on again.
             try:
                 _see(night, house.read(BASE_IDS), now)
             except (house.HADown, PermissionDenied) as exc:
@@ -289,7 +300,8 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
         # The hub refuses the whole read when one light can't be read. None of
         # these lights was read, so every start that came due by the time the
         # refusal came back is missed (a later read never makes it up). Then
-        # read the lodge mode and the sun alone, and each light on its own.
+        # read the lodge mode and the sun alone, and each light on its own
+        # (after the offs, so the probes never hold up cleanup).
         _miss(night, clock_now(), "read_denied", entity_ids=batch)
         refused |= batch
         try:
@@ -301,6 +313,11 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
             log.warning("presence lighting: the hub refused reading the lodge mode: %s", exc)
             _miss(night, clock_now(), "read_denied")
             return "read_denied"
+    _see(night, states, now)
+    t = _Tick(night, clock_now, tz_ok)
+    # Offs first, none held back by the tick budget (each is read again right
+    # before it), so a slow call never pushes one past 02:00.
+    _offs(t, now)
     for eid in sorted(refused & lights):
         asked = clock_now()
         try:
@@ -313,31 +330,45 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
             # wasn't read in time, so it's missed too; later ones run as usual.
             _miss(night, asked, "read_denied", entity_ids={eid})
             refused.discard(eid)
-    _see(night, states, now)
-    t = _Tick(night, clock_now, tz_ok)
-    due = list(night.actions.filter(state__in=A.PENDING, due__lte=now))
-    due.sort(key=lambda a: (a.kind != A.OFF, a.due, a.id))  # cleanup first
-    for a in due:
-        if a.kind == A.ON and over():
-            # Only starts wait for the next tick: every off goes out now (each is
-            # read again right before it), so a slow call never pushes one past 02:00.
+    starts = list(night.actions.filter(kind=A.ON, state__in=A.PENDING, due__lte=now))
+    starts.sort(key=lambda a: (a.due, a.id))
+    for a in starts:
+        if over():
             log.warning("presence lighting: a slow tick; the rest goes on the next one")
             break
-        a.refresh_from_db()
-        if a.state not in A.PENDING:
-            continue
-        if a.kind == A.OFF and a.next_try is not None and a.next_try > clock_now():
-            continue
-        try:
-            (_stop if a.kind == A.OFF else _start)(t, a)
-        except Exception:  # noqa: BLE001 - settle it now, not at the next restart
-            log.exception("presence lighting: %s failed", a.action_id)
-            a.refresh_from_db()
-            if a.state == A.ATTEMPTING:
-                _settle(a, "interrupted")
+        _one(t, a)
+    _confirm_offs(night, t.sent)
+    # Offs whose retry came due while this tick was busy go now, not a tick later.
+    first = [a.pk for a in t.sent]
+    t.sent = []
+    _offs(t, clock_now(), skip=set(first))
     _confirm_offs(night, t.sent)
     _finish_if_done(night, clock_now())
     return night.occupancy
+
+
+def _one(t, a):
+    a.refresh_from_db()
+    if a.state not in A.PENDING:
+        return
+    if a.kind == A.OFF and a.next_try is not None and a.next_try > t.now():
+        return
+    try:
+        (_stop if a.kind == A.OFF else _start)(t, a)
+    except Exception:  # noqa: BLE001 - settle it now, not at the next restart
+        log.exception("presence lighting: %s failed", a.action_id)
+        a.refresh_from_db()
+        if a.state == A.ATTEMPTING:
+            _settle(a, "interrupted")
+
+
+def _offs(t, now, skip=()):
+    """Every off due by ``now`` whose retry time has come."""
+    offs = [a for a in t.night.actions.filter(kind=A.OFF, state__in=A.PENDING, due__lte=now)
+            if a.pk not in skip]
+    offs.sort(key=lambda a: (a.due, a.id))
+    for a in offs:
+        _one(t, a)
 
 
 def _confirm_offs(night, sent):
@@ -347,7 +378,7 @@ def _confirm_offs(night, sent):
     if not sent:
         return
     try:
-        states = house.read({a.entity_id for a in sent})
+        states = _read_within({a.entity_id for a in sent}, CONFIRM_LIMIT_S)
     except (house.HADown, PermissionDenied) as exc:
         log.info("presence lighting: couldn't confirm %d off(s) yet: %s", len(sent), exc)
         return
@@ -360,6 +391,36 @@ def _confirm_offs(night, sent):
             if on is not None and on.state == A.OWNED:
                 _end(on, A.DONE, "")
             _end(a, A.DONE, "", a.attempted_at)
+
+
+_confirming = []  # a confirmation read still waiting for its reply (at most one)
+
+
+def _read_within(ids, limit):
+    """:func:`house.read` that gives up waiting after ``limit`` seconds (HADown).
+    A reply that comes later is dropped. While one is still outstanding no other
+    is started, so slow replies never pile up."""
+    if _confirming and _confirming[0].is_alive():
+        raise house.HADown("an earlier confirmation hasn't answered yet")
+    _confirming.clear()
+    box = {}
+
+    def run():
+        try:
+            box["states"] = house.read(ids)
+        except BaseException as exc:  # noqa: BLE001 - handed back to the caller
+            box["error"] = exc
+
+    th = threading.Thread(target=run, name="presence-lighting-confirm", daemon=True)
+    _confirming.append(th)
+    th.start()
+    th.join(limit)
+    if th.is_alive():
+        raise house.HADown(f"no reply within {limit:g} s")
+    _confirming.clear()
+    if "error" in box:
+        raise box["error"]
+    return box["states"]
 
 
 def _see(night, states, now):
@@ -448,6 +509,9 @@ def _transition(night, occ, now):
         # even if it's away again later, and even if the routine is turned back
         # on (starts cancelled by turning it off can't come back any more).
         cancel_starts(occ, nights=[night])
+    if occ in ("home", "preheat"):
+        # Seen while the routine was off (at any time tonight, before the first
+        # slot too): its cancelled starts can't come back when it's turned on.
         for a in _revivable(night, now):
             _end(a, A.CANCELLED, occ)
             off = _partner(a)
@@ -529,6 +593,7 @@ def _start(t, a):
         return no(A.FAILED, "group")
     if st.get("state") != "off":
         return no(A.LEFT_ALONE, "already_on")
+    _handed_over(night, a)
     now = t.now()
     if now >= _start_by(night, a, off):
         return no(A.EXPIRED, "missed")
@@ -552,6 +617,23 @@ def _start(t, a):
     a.state, a.reason, a.done_at = A.OWNED, "", t.now()
     a.save(update_fields=["fingerprint", "state", "reason", "done_at"])
     return None
+
+
+def _handed_over(night, a):
+    """``a`` read its light off just now: an earlier slot's off for the same
+    light that already went out took effect. It's done, before ``a`` turns the
+    light on, so it can never turn ``a``'s light off later."""
+    for off in night.actions.filter(kind=A.OFF, state__in=A.PENDING, entity_id=a.entity_id,
+                                    tries__gt=0).exclude(pair=a).select_related("pair"):
+        if off.pair is not None and off.pair.state == A.OWNED:
+            _end(off.pair, A.DONE, "")
+        _end(off, A.DONE, "", off.attempted_at)
+
+
+def _taken_by_later(night, on):
+    """A later start on the same light that may have it on now."""
+    return night.actions.filter(kind=A.ON, entity_id=on.entity_id, due__gt=on.due,
+                                state__in=(A.ATTEMPTING, A.OWNED, A.UNCONFIRMED)).exists()
 
 
 def _relinquish(night, on, off, now):
@@ -604,6 +686,18 @@ def _stop(t, a):
         # Its own off went out before (a restart or a slow reply): confirmed.
         _end(on, A.DONE, "")
         return _end(a, A.DONE, "already_off", now)
+    on.refresh_from_db()
+    if on.state != A.OWNED:
+        return _end(a, A.NOT_NEEDED, "")
+    if _taken_by_later(night, on):
+        # A later slot turned it on after this off went out (or has it now):
+        # the light is that slot's, so this off is never sent.
+        if a.tries:
+            _end(on, A.DONE, "")
+            return _end(a, A.DONE, "", a.attempted_at)
+        # Its off never went out, so the light was off by someone else's hand
+        # before the later slot turned it on.
+        return _relinquish(night, on, a, now)
     if house.changed(on.fingerprint, st):
         return _relinquish(night, on, a, now)
     if ok is not None and a.entity_id not in ok:

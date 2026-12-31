@@ -1,5 +1,6 @@
 """The evening lights engine against the app's real manifest on a FakeBroker and
 a fake Home Assistant shaped like Sun Peaks'."""
+import time
 from datetime import timedelta
 from unittest import TestCase, mock
 
@@ -742,9 +743,8 @@ class RestartTests(LightsCase):
         self.tick(at(19, 0))
         with self.crash_after_write(RuntimeError):
             self.tick(at(19, 30))
-        off = self.action("s1", A.OFF, DIMMER)
-        self.assertEqual((off.state, off.reason), (A.RETRY, "interrupted"))
-        self.tick(at(19, 30, 30))
+        # Settled as interrupted, then looked at again before the tick ends: it
+        # reads off, so it's done without sending it again.
         off = self.action("s1", A.OFF, DIMMER)
         self.assertEqual((off.state, off.reason), (A.DONE, "already_off"))
         self.assertEqual(len(self.ha.light_writes("turn_off")), 1)
@@ -810,6 +810,38 @@ class RestartTests(LightsCase):
         self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)],
                          ["turn_on", "turn_off", "turn_on"])
         self.assertEqual(self.action("b", A.ON, DIMMER).state, A.OWNED)
+
+    def shared_light_handover(self, light, pcts):
+        slots = two_slots(light, light)
+        for slot, pct in zip(slots, pcts):
+            slot["lights"][0]["pct"] = pct
+        self.enable(slots)
+        self.tick(at(19, 0))
+        self.tick(at(19, 31, 30))  # A's off and B's start in one late tick
+        a_on, a_off = self.action("a", A.ON, light), self.action("a", A.OFF, light)
+        self.assertEqual((a_on.state, a_off.state), (A.DONE, A.DONE))  # settled
+        self.ticks(at(19, 32), at(19, 50, 30))
+        self.assertTrue(self.ha.is_on(light), "B's light was turned off before B's end")
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=light)],
+                         ["turn_on", "turn_off", "turn_on"])
+        self.ticks(at(19, 51), at(19, 53))
+        self.assertFalse(self.ha.is_on(light))
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=light)],
+                         ["turn_on", "turn_off", "turn_on", "turn_off"])
+        self.assertEqual(self.action("b", A.OFF, light).state, A.DONE)
+        self.assertEqual(self.action("b", A.OFF, light).attempted_at, at(19, 51))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+
+    def test_shared_light_same_brightness_stays_with_the_next_slot(self):
+        self.shared_light_handover(DIMMER, (50, 50))
+
+    def test_shared_on_off_light_stays_with_the_next_slot(self):
+        self.broker.pick(PICK, ONOFF)
+        self.ha.light(ONOFF)
+        self.shared_light_handover(ONOFF, (None, None))
+
+    def test_shared_light_other_brightness_stays_with_the_next_slot(self):
+        self.shared_light_handover(DIMMER, (50, 70))
 
     def test_restart_before_the_start(self):
         self.enable(one_slot())
@@ -1166,6 +1198,64 @@ class SlowConfirmationTests(LightsCase):
         self.assertEqual({self.action("s1", A.OFF, e).state for e in (DIMMER, RGB, ONOFF)}, {A.DONE})
 
 
+class RetryWindowTests(LightsCase):
+    """An off whose retry comes due while another light's confirmation is slow
+    still gets its own try before 02:00; a confirmation is waited for only so long."""
+
+    def both_on(self):
+        slots = one_slot()
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        self.enable(slots)
+        self.tick(at(19, 0))
+        self.assertTrue(self.ha.is_on(DIMMER) and self.ha.is_on(RGB))
+
+    def test_a_retry_due_during_a_slow_confirmation_still_goes_before_two(self):
+        self.both_on()
+        # RGB's off went out at 1:58:30 and got no reply; it's tried again from 1:59:30.
+        A.objects.filter(slot="s1", kind=A.OFF, entity_id=RGB).update(
+            state=A.RETRY, reason="no_reply", tries=1, attempted_at=at(1, 58, 30, next_day=True),
+            next_try=at(1, 59, 30, next_day=True))
+        stalled = []
+
+        def slow_reply(ids):
+            # The dimmer's confirmation answers 21 s later, after RGB's retry time.
+            if not stalled and DIMMER in ids and self.ha.light_writes("turn_off", DIMMER):
+                stalled.append(set(ids))
+                self.elapsed += 21
+        self.ha.before_read.append(slow_reply)
+        self.tick(at(1, 59, 15, next_day=True))  # the worker's next tick would be after 02:00
+        self.assertTrue(stalled, "the slow read never happened")
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, RGB])
+        self.assertFalse(self.ha.is_on(RGB))
+        self.tick(at(2, 0, 6, next_day=True))
+        for eid in (DIMMER, RGB):
+            self.assertEqual(self.action("s1", A.OFF, eid).state, A.DONE, eid)
+
+    def test_a_confirmation_that_doesnt_answer_isnt_waited_for(self):
+        self.both_on()
+        self._patch("vacation_mode.lights.engine.CONFIRM_LIMIT_S", 0.2)
+        self.addCleanup(lambda: [th.join(5) for th in list(engine._confirming)])
+        slept = []
+
+        def hanging_reply(ids):
+            # A real delay: the reply to the confirmation read takes 1.5 s.
+            if not slept and DIMMER in ids and self.ha.light_writes("turn_off", DIMMER):
+                slept.append(1)
+                time.sleep(1.5)
+        self.ha.before_read.append(hanging_reply)
+        t0 = time.monotonic()
+        self.tick(at(1, 59, 0, next_day=True))
+        took = time.monotonic() - t0
+        self.assertTrue(slept, "the slow read never happened")
+        self.assertLess(took, 1.2)
+        self.assertEqual(len(self.ha.light_writes("turn_off")), 2)
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RETRY)  # not confirmed yet
+        for th in list(engine._confirming):
+            th.join(5)
+        self.tick(at(1, 59, 30, next_day=True))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+
+
 class RefusedReadSpanningAStartTests(LightsCase):
     """A start whose light wasn't read before its time (the read came back refused
     after it) expires, even if a fallback read works or the light can be read
@@ -1267,6 +1357,40 @@ class ReviveAfterAModeChangeTests(LightsCase):
         self.tick(at(19, 15))
         self.assertFalse(self.ha.is_on(DIMMER))
         self.assert_not_revived("preheat")
+
+    def off_before_the_first_slot(self, occ):
+        self.enable(two_slots(second=RGB))
+        self.tick(at(17, 0))  # tonight's plan is made
+        LightsConfig.objects.update(enabled=False)
+        engine.cancel_starts("turned_off", now=at(17, 5))
+        self.tick(at(17, 10))
+        self.ha.occupancy(occ)
+        self.tick(at(17, 30))  # the worker sees it while the switch is off
+        self.ha.occupancy("away")
+        self.tick(at(18, 0))
+        self.enable()
+        self.assertEqual(engine.revive_starts(at(18, 30), occupancy="away"), 0)
+        self.ticks(at(18, 30), at(20, 0), timedelta(minutes=1))
+        self.assertEqual(self.ha.light_writes("turn_on"), [])
+        for slot, eid in (("a", DIMMER), ("b", RGB)):
+            on = self.action(slot, A.ON, eid)
+            self.assertEqual((on.state, on.reason), (A.CANCELLED, occ))
+
+    def test_home_before_the_first_slot(self):
+        self.off_before_the_first_slot("home")
+
+    def test_preheat_before_the_first_slot(self):
+        self.off_before_the_first_slot("preheat")
+
+    def test_home_before_the_first_slot_with_it_left_on_still_runs(self):
+        # Ordinary pre-evening behaviour: never turned off, the lodge back to away.
+        self.enable(two_slots(second=RGB))
+        self.tick(at(17, 0))
+        self.ha.occupancy("home")
+        self.tick(at(17, 30))
+        self.ha.occupancy("away")
+        self.ticks(at(18, 0), at(19, 1), timedelta(minutes=1))
+        self.assertEqual(self.action("a", A.ON, DIMMER).state, A.OWNED)
 
     def test_preheat_after_cleanup_finished(self):
         self.off_at_ten_past()
