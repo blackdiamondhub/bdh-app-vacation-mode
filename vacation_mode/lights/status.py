@@ -95,10 +95,16 @@ def _as_of(night, actions, now):
     by_id = {a.id: a for a in actions}
     for a in actions:
         on = by_id.get(a.pair_id)
-        if a.kind == A.OFF and a.state in A.PENDING and on is not None and on.state == A.OWNED:
+        if a.kind == A.OFF and a.state in A.PENDING and on is not None and on.state in (A.OWNED, A.UNCONFIRMED):
             a.state = A.BLOCKED if a.reason == "not_allowed" else A.UNCONFIRMED
             a.done_at = a.done_at or night.off_cutoff
     return actions
+
+
+def _after_unconfirmed(off, actions):
+    """An off that follows a start that never confirmed: that start is the one
+    shown as maybe on, so the light isn't listed twice."""
+    return any(a.id == off.pair_id and a.state == A.UNCONFIRMED for a in actions)
 
 
 def _warned(now):
@@ -148,9 +154,10 @@ def _fill(out, night, actions):
     for a in actions:
         if a.kind == A.ON and still_owned(a):
             out["on_now"].append({"entity_id": a.entity_id, "pct": a.pct, "slot": a.slot})
-        if a.kind == A.ON and a.state == A.UNCONFIRMED:
+        if a.kind == A.ON and a.state == A.UNCONFIRMED and getattr(off_of.get(a.id), "state", None) != A.DONE:
+            # (A start that never confirmed whose off then confirmed is off.)
             out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": "start_unconfirmed"})
-        if a.kind == A.OFF and a.state in (A.UNCONFIRMED, A.BLOCKED):
+        if a.kind == A.OFF and a.state in (A.UNCONFIRMED, A.BLOCKED) and not _after_unconfirmed(a, actions):
             out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": a.state})
         if a.kind == A.OFF and a.state == A.RETRY and a.reason == "not_allowed":
             out["blocked_offs"].append({"entity_id": a.entity_id, "slot": a.slot})

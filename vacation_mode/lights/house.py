@@ -18,10 +18,17 @@ PATH = "scheduled:lived_in_lights"
 CONFIRM_READS = 3
 CONFIRM_GAP_S = 1.0
 BRIGHTNESS_SLACK = 3
-# How far a light's brightness (0-255) may drift from what was read back after
-# turning it on before it counts as changed by someone. Devices round levels
-# (a 0-99 Z-Wave dimmer is ~2.6 steps), so a re-report of the same level isn't a change.
-CHANGE_SLACK = 5
+# How far a light's brightness (0-255) may be from what the routine set before
+# it counts as changed by someone: about 10 %. Devices round levels (a 0-99
+# Z-Wave dimmer is ~2.6 steps) and some don't land exactly on the level asked
+# for, so only a clear change counts. (Getting it wrong the other way only
+# costs an off for a light someone nudged, which is fine.)
+CHANGE_SLACK = 26
+# A dimmer set up with a minimum or maximum level sits there when asked for
+# less or more: asked below CLAMP_LOW, anything up to it is as the routine
+# left it; asked above CLAMP_HIGH, anything down to it.
+CLAMP_LOW = 77    # 30 %
+CLAMP_HIGH = 179  # 70 %
 DEAD = ("unavailable", "unknown")
 
 sleep = time.sleep  # tests replace it
@@ -148,6 +155,26 @@ def matches_on(state, pct, was_dimmable):
         return True
     b = ((state.get("attributes") or {}).get("brightness"))
     return isinstance(b, (int, float)) and abs(b - brightness_for(pct)) <= BRIGHTNESS_SLACK
+
+
+def near_on(state, pct, was_dimmable):
+    """``state`` could be what a start asking for ``pct`` left, as far as telling
+    a hand change goes (not confirming the start: that's :func:`matches_on`).
+    On, and the brightness within :data:`CHANGE_SLACK` of what was asked, or
+    where the dimmer's own minimum or maximum would put it. A light that is on
+    with no brightness reported isn't evidence of a change either. Only off, or
+    a clear brightness change, says someone changed it."""
+    if (state or {}).get("state") != "on":
+        return False
+    if pct is None or not was_dimmable:
+        return True
+    b = (state.get("attributes") or {}).get("brightness")
+    if not isinstance(b, (int, float)):
+        return True
+    want = brightness_for(pct)
+    if abs(b - want) <= CHANGE_SLACK:
+        return True
+    return want < b <= CLAMP_LOW or want > b >= CLAMP_HIGH
 
 
 def read_back(entity_id, check, reads=CONFIRM_READS):

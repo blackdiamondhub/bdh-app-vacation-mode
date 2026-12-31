@@ -94,6 +94,7 @@ class FakeHA:
         self.after_write = []  # fn(service, entity_id) run after each light write reaches HA
         self.before_read = []  # fn(entity_ids) run as each read arrives (a hanging read moves time on)
         self.deny_read = set()  # entities the hub refuses to read (the whole read is refused)
+        self.min_level = {}  # dimmers set up with a minimum level (0-255): never set lower
         broker.on("ha.get_entity_states", self._read)
         broker.on("ha.call_service", self._call)
 
@@ -178,7 +179,7 @@ class FakeHA:
                 s["state"] = "on"
                 attrs["color_mode"] = modes[0] if modes else "onoff"
                 if "brightness_pct" in data and any(m != "onoff" for m in modes):
-                    attrs["brightness"] = round(data["brightness_pct"] * 255 / 100)
+                    attrs["brightness"] = max(round(data["brightness_pct"] * 255 / 100), self.min_level.get(t, 0))
                 elif any(m != "onoff" for m in modes) and not attrs.get("brightness"):
                     attrs["brightness"] = 255
             elif svc == "turn_off":

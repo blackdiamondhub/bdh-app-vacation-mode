@@ -10,7 +10,7 @@ from bdh_sdk.rpc import PermissionDenied
 
 from vacation_mode.models import LightsConfig, NightPlan, PlanAction as A
 
-from .. import clock, engine, house, plan, worker
+from .. import clock, engine, house, plan, status, worker
 from .base import (DEFAULT_LIGHTS, DIMMER, HUB_USER, ONOFF, PICK, RGB, WINTER, LightsCase, local,
                    one_slot)
 
@@ -640,13 +640,14 @@ class OwnershipTests(LightsCase):
         self.assertEqual(self.action("s1", A.ON, DIMMER).reason, "unavailable")
         self.assertEqual(self.ha.light_writes(), [])
 
-    def test_not_confirmed_is_never_owned_or_turned_off(self):
+    def test_not_confirmed_is_never_owned_but_its_off_still_goes(self):
         self.ha.ignore.add(DIMMER)
         self.enable(one_slot())
         self.ticks(at(19, 0), at(19, 31), timedelta(minutes=1))
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "not_confirmed"))
-        self.assertEqual(self.ha.light_writes("turn_off"), [])
+        # It may still come on: off doesn't settle it, the off goes anyway.
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
         self.assertEqual(len(self.ha.light_writes("turn_on")), 1)
 
     def test_lost_reply_is_unconfirmed_and_never_resent(self):
@@ -656,9 +657,9 @@ class OwnershipTests(LightsCase):
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "no_reply"))
         self.assertEqual(len(self.ha.light_writes("turn_on")), 1)
-        self.assertEqual(self.ha.light_writes("turn_off"), [])
-        # It happened anyway: the light is on, and the status says it may be.
-        self.assertTrue(self.ha.is_on(DIMMER))
+        # It happened anyway: its off is still owed and goes at the slot's end.
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
 
 
 class SunTests(LightsCase):
@@ -698,7 +699,7 @@ class RestartTests(LightsCase):
             raise exc("the process died here")
         return mock.patch.object(house, "call", call)
 
-    def test_restart_during_a_start_is_unconfirmed_never_replayed(self):
+    def test_restart_during_a_start_is_unconfirmed_never_replayed_and_still_turned_off(self):
         self.enable(one_slot())
         with self.crash_after_write(), self.assertRaises(Died):
             self.tick(at(19, 0))
@@ -706,10 +707,18 @@ class RestartTests(LightsCase):
         self.assertEqual(engine.recover(), 1)
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "restarted"))
+        self.assertIn(self.action("s1", A.OFF, DIMMER).state, A.PENDING)  # its off is still owed
         self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
-        self.assertEqual(len(self.ha.light_writes("turn_on")), 1)
-        self.assertEqual(self.ha.light_writes("turn_off"), [])
-        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.NOT_NEEDED)
+        self.assertEqual(len(self.ha.light_writes("turn_on")), 1)  # never replayed
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])  # on time
+        self.assertFalse(self.ha.is_on(DIMMER))
+        # The start may still land late: its off is owed once more in the last pass.
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertEqual((off.state, off.reason), (A.RETRY, "until_final"))
+        self.tick(at(1, 59, 45, next_day=True))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, DIMMER])
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+        self.assertEqual(status.summary(at(1, 59, 50, next_day=True))["may_be_on"], [])
 
     # An error part way through a write, with no restart: settled in the same
     # tick, so nothing sits "attempting" until the app restarts.
@@ -721,7 +730,8 @@ class RestartTests(LightsCase):
         self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "interrupted"))
         self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
         self.assertEqual(len(self.ha.light_writes("turn_on")), 1)
-        self.assertEqual(self.ha.light_writes("turn_off"), [])
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
 
     def test_error_before_a_start_write_is_unconfirmed_never_sent_again(self):
         self.enable(one_slot())
@@ -730,7 +740,113 @@ class RestartTests(LightsCase):
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "interrupted"))
         self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
-        self.assertEqual(self.ha.light_writes(), [])
+        # Never sent again; its off still goes at the slot's end (it can't tell
+        # whether the start went out, and an extra off is fine).
+        self.assertEqual([w[:2] for w in self.ha.light_writes()], [("turn_off", DIMMER)])
+
+    def test_a_start_whose_reply_was_lost_is_still_turned_off(self):
+        self.enable(one_slot())
+        self.ha.lose_reply.add(DIMMER)
+        self.tick(at(19, 0))  # it came on; the reply never did
+        self.ha.lose_reply.clear()
+        on = self.action("s1", A.ON, DIMMER)
+        self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "no_reply"))
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual(len(self.ha.light_writes("turn_on")), 1)
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+
+    def test_a_start_that_came_on_after_its_check_is_still_turned_off(self):
+        self.enable(one_slot())
+        self.ha.ignore.add(DIMMER)
+        self.tick(at(19, 0))  # not on yet when it's checked
+        self.ha.ignore.clear()
+        self.assertEqual(self.action("s1", A.ON, DIMMER).reason, "not_confirmed")
+        self.ha.touch(DIMMER, user_id=HUB_USER, state="on", brightness=128, color_mode="brightness")  # comes on late, at 50%
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+
+    def test_an_unconfirmed_start_whose_light_stayed_off_still_gets_its_off(self):
+        # Off doesn't settle it (the start may still land): the off goes at the
+        # slot's end and once more in the last pass. Extra offs are fine.
+        self.enable(one_slot())
+        self.ha.ignore.add(DIMMER)
+        self.tick(at(19, 0))
+        self.ha.ignore.clear()
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).reason, "until_final")
+        self.tick(at(1, 59, 45, next_day=True))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, DIMMER])
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+
+    def late_landing_start(self):
+        """A one-minute slot picked up at 19:00:50; its ON hasn't happened yet
+        and the reply times out ten seconds later, as the slot ends."""
+        self.enable(one_slot(dur=(1, 1)))
+        self.ha.ignore.add(DIMMER)
+        self.ha.lose_reply.add(DIMMER)
+
+        def slow_on(svc, eid):
+            if svc == "turn_on":
+                self.elapsed += 10
+        self.ha.after_write.append(slow_on)
+        self.tick(at(19, 0, 50))
+        self.ha.after_write.remove(slow_on)
+        self.ha.ignore.clear()
+        self.ha.lose_reply.clear()
+        self.assertEqual(self.action("s1", A.ON, DIMMER).reason, "no_reply")
+        self.assertNotEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)  # read off, not settled
+
+    def lands(self):
+        self.ha.touch(DIMMER, user_id=HUB_USER, state="on", brightness=128, color_mode="brightness")
+
+    def test_a_start_that_lands_after_its_light_read_off_is_still_turned_off(self):
+        self.late_landing_start()
+        self.lands()  # just after the slot-end read saw it off
+        self.ticks(at(19, 1, 30), at(19, 3))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+
+    def test_a_start_that_lands_after_its_off_went_is_turned_off_in_the_last_pass(self):
+        self.late_landing_start()
+        self.ticks(at(19, 1, 30), at(19, 2))  # still off: the off goes anyway
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertEqual((off.state, off.reason), (A.RETRY, "until_final"))
+        self.assertEqual(self.tick(at(19, 2, 30))["wake_at"], at(1, 59, 45, next_day=True))
+        self.lands()  # after that off
+        self.tick(at(1, 59, 45, next_day=True))
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, DIMMER])
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+
+    def test_an_unconfirmed_start_isnt_followed_by_an_off_after_a_hand_change(self):
+        self.enable(one_slot())
+        self.ha.lose_reply.add(DIMMER)
+        self.tick(at(19, 0))
+        self.ha.lose_reply.clear()
+        self.ha.touch(DIMMER, brightness=20)  # someone dims it by hand
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual(self.ha.light_writes("turn_off"), [])
+        self.assertTrue(self.ha.is_on(DIMMER))
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RELINQUISHED)
+
+    def test_an_unconfirmed_starts_off_still_gets_the_last_pass_before_two(self):
+        self.enable(one_slot())
+        self.ha.lose_reply.add(DIMMER)
+        self.tick(at(19, 0))
+        self.ha.lose_reply.clear()
+        self.ha.down = True  # can't reach HA until the last pass
+        self.ticks(at(19, 30), at(1, 59, 30, next_day=True), timedelta(minutes=10))
+        out = self.tick(at(1, 59, 35, next_day=True))
+        self.assertIsNotNone(out["wake_at"])  # the worker still wakes for it
+        self.assertLess(out["wake_at"], at(2, 0, next_day=True))
+        self.ha.down = False
+        self.tick(out["wake_at"])
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
 
     def test_read_back_refused_is_unconfirmed_not_stuck(self):
         self.enable(one_slot())
@@ -873,7 +989,10 @@ class RestartTests(LightsCase):
         self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)], ["turn_on", "turn_on", "turn_off"])
         self.ticks(at(19, 33), at(20, 0), timedelta(minutes=1))
         self.assertEqual(self.action("a", A.OFF, DIMMER).state, A.DONE)
-        self.assertEqual(len(self.ha.light_writes(entity_id=DIMMER)), 3)
+        # B's start never confirmed: its off goes too at B's end (an extra off).
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)],
+                         ["turn_on", "turn_on", "turn_off", "turn_off"])
+        self.assertEqual(self.action("b", A.OFF, DIMMER).attempted_at, at(19, 51))
 
     def test_restart_part_way_through_a_handover_leaves_a_hand_change_alone(self):
         self.enable(two_slots(DIMMER, DIMMER))
@@ -909,7 +1028,10 @@ class RestartTests(LightsCase):
         self.assertEqual(self.action("c", A.ON, DIMMER).state, A.LEFT_ALONE)
         self.ticks(at(19, 53), at(20, 20), timedelta(minutes=1))
         self.assertEqual(self.action("a", A.OFF, DIMMER).state, A.DONE)
-        self.assertEqual(len(self.ha.light_writes(entity_id=DIMMER)), 3)
+        # B's start never confirmed: its off goes too (an extra off), nothing else.
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)],
+                         ["turn_on", "turn_on", "turn_off", "turn_off"])
+        self.assertFalse(self.ha.is_on(DIMMER))
 
     def test_restart_after_a_handover_leaves_it_with_the_later_slot(self):
         self.enable(two_slots(DIMMER, DIMMER))
@@ -1290,6 +1412,145 @@ class ChangedTests(TestCase):
         # A fingerprint saved by an earlier build (timestamps, context) is read for its values only.
         old = {"state": "on", "brightness": 128, "last_updated": "a", "context": "b", "color_mode": "hs"}
         self.assertFalse(house.changed(old, self.st(brightness=128, color_mode="xy")))
+
+    def test_near_on(self):
+        dim = True
+        # Within about 10 % of what was asked, or where a dimmer's minimum or
+        # maximum would hold it, or on with no level reported: as the start left it.
+        for pct, b in ((50, 128), (50, 128 + house.CHANGE_SLACK), (50, 128 - house.CHANGE_SLACK),
+                       (10, 51), (10, house.CLAMP_LOW), (100, house.CLAMP_HIGH), (50, None)):
+            self.assertTrue(house.near_on(self.st(brightness=b), pct, dim), (pct, b))
+        # Off, or a clear change: someone else's doing.
+        for pct, b in ((50, 128 + house.CHANGE_SLACK + 1), (50, 60), (10, house.CLAMP_LOW + 1),
+                       (100, house.CLAMP_HIGH - 1), (30, 20)):
+            self.assertFalse(house.near_on(self.st(brightness=b), pct, dim), (pct, b))
+        self.assertFalse(house.near_on(self.st("off"), 50, dim))
+        self.assertTrue(house.near_on(self.st(brightness=3), 50, False))  # an on/off light
+
+
+class DimmerLimitTests(LightsCase):
+    """A dimmer that doesn't land on the level asked for (its own minimum) isn't
+    changed by hand: the start never confirms, but its off still goes."""
+
+    def test_a_dimmer_held_at_its_minimum_is_still_turned_off(self):
+        self.ha.min_level[DIMMER] = house.brightness_for(20)
+        self.enable(one_slot(pct=10))
+        self.tick(at(19, 0))
+        on = self.action("s1", A.ON, DIMMER)
+        self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "not_confirmed"))
+        self.assertEqual(self.ha.states[DIMMER]["attributes"]["brightness"], 51)  # 20 %, not 10 %
+        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertNotIn(DIMMER, NightPlan.objects.get().relinquished)
+
+    def test_a_handover_to_a_dimmer_held_at_its_minimum_keeps_an_off_owed(self):
+        # A 19:00-19:30 at 50 %, B 19:31-19:51 at 10 %: the dimmer stops at 20 %.
+        slots = two_slots(DIMMER, DIMMER)
+        slots[1]["lights"][0]["pct"] = 10
+        self.ha.min_level[DIMMER] = house.brightness_for(20)
+        self.enable(slots)
+        self.tick(at(19, 0))
+        self.assertEqual(self.action("a", A.ON, DIMMER).state, A.OWNED)
+        self.tick(at(19, 31, 30))  # A's off and B's start in one tick: B's ON goes
+        self.assertEqual(self.action("b", A.ON, DIMMER).state, A.UNCONFIRMED)
+        self.assertNotEqual(self.action("a", A.OFF, DIMMER).state, A.RELINQUISHED)
+        self.ticks(at(19, 32), at(19, 53))
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+        self.assertNotIn(DIMMER, NightPlan.objects.get().relinquished)
+
+
+class FinalPassSlowLightTests(LightsCase):
+    """In the last pass each light's read and off have their own time limit: one
+    slow light can't use up the pass for another."""
+
+    def setUp(self):
+        super().setUp()
+        self.waits = []
+
+        def give_up(th, limit):
+            # The app's wait, on lodge time: a reply still not in after a short
+            # real wait is given up on, and that cost the limit.
+            th.join(0.3)
+            if not th.is_alive():
+                return True
+            self.elapsed += limit
+            for w in self.waits:
+                w.abandoned = True
+                w.set()
+            return False
+        # (create: the builds before these limits have no _join; nothing gives up there.)
+        p = mock.patch("vacation_mode.lights.engine._join", give_up, create=True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(lambda: [w.set() for w in self.waits])
+
+    def takes(self, seconds):
+        """A reply that takes ``seconds`` (unless the app stops waiting for it)."""
+        w = threading.Event()
+        w.abandoned = False
+        self.waits.append(w)
+        w.wait(1.0)  # a real wait, long enough for the app to give up first
+        if not w.abandoned:
+            self.elapsed += seconds
+
+    def owed_offs_until_the_last_pass(self):
+        slots = one_slot()
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        self.enable(slots)
+        self.tick(at(19, 0))
+        self.ha.down = True  # HA isn't answering from the slot's end ...
+        self.tick(at(19, 30))
+        self.tick(at(1, 59, 30, next_day=True))
+        self.ha.down = False  # ... until 01:59:45
+        offs = sorted(self.actions(kind=A.OFF), key=lambda a: (a.due, a.id))
+        self.assertTrue(all(a.state in A.PENDING for a in offs))
+        return offs[0].entity_id, offs[1].entity_id
+
+    def test_a_slow_read_and_write_dont_cost_another_light_its_off(self):
+        slow, other = self.owed_offs_until_the_last_pass()
+        done = set()
+
+        def slow_read(ids):
+            if "read" not in done and slow in ids and other not in ids:
+                done.add("read")
+                self.takes(6)
+
+        def slow_write(svc, eid):
+            if "write" not in done and svc == "turn_off" and eid == slow:
+                done.add("write")
+                self.takes(10)
+        self.ha.before_read.append(slow_read)
+        self.ha.after_write.append(slow_write)
+        t, cutoff = at(1, 59, 45, next_day=True), at(2, 0, next_day=True)
+        for _ in range(20):  # the worker's wakes until 02:00
+            if t >= cutoff:
+                break
+            out = self.tick(t)
+            t = max(out["wake_at"] or out["at"] + timedelta(seconds=30), out["at"])
+        self.tick(at(2, 0, 30, next_day=True))
+        for eid in (other, slow):
+            self.assertFalse(self.ha.is_on(eid), eid)
+            off = self.action("s1", A.OFF, eid)
+            self.assertIsNotNone(off.attempted_at, eid)
+            self.assertLess(off.attempted_at, cutoff, eid)
+        self.assertEqual(sorted(w[1] for w in self.ha.light_writes("turn_off")), sorted([slow, other]))
+
+    def test_a_write_hanging_past_two_doesnt_cost_another_light_its_off(self):
+        slow, other = self.owed_offs_until_the_last_pass()
+        hung = []
+
+        def hanging_write(svc, eid):
+            if not hung and svc == "turn_off" and eid == slow:
+                hung.append(1)
+                self.takes(20)
+        self.ha.after_write.append(hanging_write)
+        self.tick(at(1, 59, 45, next_day=True))
+        self.assertTrue(hung)
+        self.assertFalse(self.ha.is_on(other))
+        off = self.action("s1", A.OFF, other)
+        self.assertLess(off.attempted_at, at(2, 0, next_day=True))
 
 
 class SlowConfirmationTests(LightsCase):
