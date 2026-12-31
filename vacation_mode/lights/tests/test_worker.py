@@ -139,3 +139,22 @@ class FinalOnceTests(SimpleTestCase):
                 self.assertNoLogs("vacation_mode.lights.worker"):
             worker._final_loop()
         self.assertEqual(seen, ["look", "look", "look", "round"])
+
+    def test_a_failed_save_is_tried_again_with_a_growing_wait(self):
+        waits, results = [], [RuntimeError("locked"), RuntimeError("locked"), RuntimeError("locked"), 1]
+
+        def record(block, timeout):
+            r = results.pop(0)
+            if not results:
+                worker._stop.set()
+            if isinstance(r, Exception):
+                raise r
+            return r
+        worker._stop.clear()
+        self.addCleanup(worker._stop.clear)
+        with mock.patch("vacation_mode.lights.engine.record_replies", record), \
+                mock.patch("django.db.close_old_connections"), \
+                mock.patch.object(worker._stop, "wait", waits.append), \
+                self.assertLogs("vacation_mode.lights.worker"):
+            worker._journal_loop()
+        self.assertEqual(waits, [worker.ROUND_RETRY_S, worker.ROUND_RETRY_S * 2, worker.ROUND_RETRY_S * 4])

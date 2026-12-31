@@ -513,6 +513,7 @@ class OwnershipTests(LightsCase):
         self.enable(slots or one_slot())
         self.tick(at(19, 0))
         self.assertEqual(self.action((slots or one_slot())[0]["id"], A.ON, DIMMER).state, A.OWNED)
+        self.tick(at(19, 1))  # settled: from here a change is someone's
 
     def assert_left_on(self):
         self.tick(at(19, 30))
@@ -826,10 +827,12 @@ class RestartTests(LightsCase):
         self.ha.lose_reply.add(DIMMER)
         self.tick(at(19, 0))
         self.ha.lose_reply.clear()
-        self.tick(at(19, 0, 30))  # the first read of it: as the start left it (50 %)
+        self.tick(at(19, 0, 30))  # too soon to be settled
+        self.assertIsNone(self.action("s1", A.ON, DIMMER).fingerprint)
+        self.tick(at(19, 1))  # the settled read: as the start left it (50 %)
         self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 128})
         self.ha.touch(DIMMER, brightness=20)  # then someone dims it by hand
-        self.ticks(at(19, 1), at(19, 31), timedelta(seconds=30))
+        self.ticks(at(19, 1, 30), at(19, 31), timedelta(seconds=30))
         self.assertEqual(self.ha.light_writes("turn_off"), [])
         self.assertTrue(self.ha.is_on(DIMMER))
         self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RELINQUISHED)
@@ -1020,16 +1023,22 @@ class RestartTests(LightsCase):
         self.assertFalse(self.ha.is_on(DIMMER))
         self.assertNotEqual(self.action("a", A.OFF, DIMMER).state, A.RELINQUISHED)
 
-    def test_restart_then_a_hand_change_after_the_first_read_is_left_alone(self):
+    def test_restart_then_a_hand_change_before_a_settled_on_reading_gets_an_extra_off(self):
+        # A's off goes after the restart, so B's start is never read on once
+        # settled and has no baseline: turning it on by hand then isn't told
+        # apart from B's start, and B's off goes (an extra off, allowed).
         self.enable(two_slots(DIMMER, DIMMER))
         self.tick(at(19, 0))
         with self.crash_after_write(), self.assertRaises(Died):
             self.tick(at(19, 31, 30))
         engine.recover()
-        self.tick(at(19, 32))  # A's off goes; B's start is read: on at 50 %, its level now
+        self.tick(at(19, 32))  # A's off goes
+        self.tick(at(19, 32, 30))  # B's start reads off once settled: no baseline
+        self.assertIsNone(self.action("b", A.ON, DIMMER).fingerprint)
         self.ha.touch(DIMMER, state="on", brightness=20)  # then someone turns it on, dimmed
         self.ticks(at(19, 33), at(19, 52), timedelta(minutes=1))
-        self.assertTrue(self.ha.is_on(DIMMER))
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
 
     def three_slots(self):
         return two_slots(DIMMER, DIMMER) + [
@@ -1108,6 +1117,7 @@ class RestartTests(LightsCase):
     def test_shared_light_changed_by_hand_isnt_taken_over(self):
         self.enable(two_slots(DIMMER, DIMMER))
         self.tick(at(19, 0))
+        self.tick(at(19, 1))  # settled
         self.ha.touch(DIMMER, brightness=200)
         self.tick(at(19, 31, 30))
         self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)], ["turn_on"])
@@ -1481,8 +1491,9 @@ class DimmerLimitTests(LightsCase):
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "not_confirmed"))
         self.assertEqual(self.ha.states[DIMMER]["attributes"]["brightness"], 89)
-        self.assertEqual(on.fingerprint, {"state": "on", "brightness": 89})
-        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.tick(at(19, 1))
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 89})
+        self.ticks(at(19, 1, 30), at(19, 31), timedelta(seconds=30))
         self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
         self.assertFalse(self.ha.is_on(DIMMER))
         self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
@@ -1493,8 +1504,9 @@ class DimmerLimitTests(LightsCase):
         self.ha.min_level[DIMMER] = 89
         self.enable(one_slot(pct=10))
         self.tick(at(19, 0))
+        self.tick(at(19, 1))  # settled at 89
         self.ha.touch(DIMMER, user_id="c" * 32, brightness=200)
-        self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.ticks(at(19, 1, 30), at(19, 31), timedelta(seconds=30))
         self.assertEqual(self.ha.light_writes("turn_off"), [])
         self.assertTrue(self.ha.is_on(DIMMER))
         self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RELINQUISHED)
@@ -1525,23 +1537,24 @@ class DimmerLimitTests(LightsCase):
 
     def test_a_clamped_dimmer_read_at_several_levels_while_settling_keeps_its_off(self):
         # The reviewer's case: 10 % asked, a 35 % minimum. While it's confirmed
-        # it reads 89, 158, 158; it settles back at 89. Every level it showed
-        # while settling is what the start left, so none of them is a change.
+        # it reads 89, 158, 158; it settles back at 89. Nothing read in its
+        # first 60 s is a baseline; the settled 89 is.
         self.ha.min_level[DIMMER] = 89
         self.drifting([89, 158, 158], then=89)
         self.enable(one_slot(pct=10))
         self.tick(at(19, 0))
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual(on.state, A.UNCONFIRMED)
-        self.assertEqual(on.fingerprint, {"state": "on", "brightness": 158, "seen": [89]})
+        self.assertIsNone(on.fingerprint)
         self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 89})
         self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
         self.assertFalse(self.ha.is_on(DIMMER))
         self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
 
     def test_a_start_cut_short_after_its_first_reading_keeps_that_reading(self):
-        # Cut short right after the first reading (89): later ticks read 158,
-        # then 89 again. 89 stays the baseline, so the off still goes.
+        # Cut short right after the first reading (89): the next tick reads 158
+        # (still settling), then 89, the baseline, so the off still goes.
         self.ha.min_level[DIMMER] = 89
         self.drifting([89, 158], then=89)
         cut = []
@@ -1556,7 +1569,7 @@ class DimmerLimitTests(LightsCase):
         self.assertTrue(cut)
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual((on.state, on.reason), (A.UNCONFIRMED, "interrupted"))
-        self.assertEqual(on.fingerprint, {"state": "on", "brightness": 89})
+        self.assertIsNone(on.fingerprint)
         self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
         self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
         self.assertFalse(self.ha.is_on(DIMMER))
@@ -1571,8 +1584,9 @@ class DimmerLimitTests(LightsCase):
         self.tick(at(19, 0))
         on = self.action("s1", A.ON, DIMMER)
         self.assertEqual(on.state, A.OWNED)
-        self.assertEqual(on.fingerprint, {"state": "on", "brightness": 128, "seen": [40]})
+        self.assertIsNone(on.fingerprint)
         self.ticks(at(19, 0, 30), at(19, 31), timedelta(seconds=30))
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 128})
         self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
         self.assertFalse(self.ha.is_on(DIMMER))
         self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
@@ -1952,9 +1966,8 @@ class FinalRoundTests(LightsCase):
         self.assertEqual(self.offs(), [])
         self.assertTrue(self.ha.is_on(DIMMER))
 
-    def test_probe_3_each_call_ends_by_2am(self):
-        # 0.1 s before 02:00 the call is bounded by 02:00, a fixed point in
-        # monotonic time, not by a time left worked out earlier.
+    def test_a_call_sent_just_before_2am_keeps_its_own_4_s(self):
+        # Sent 0.1 s before 02:00: its reply may take its full budget, not 0.1 s.
         self.owe(DIMMER)
         seen = []
 
@@ -1965,7 +1978,45 @@ class FinalRoundTests(LightsCase):
             for th in engine.final_round(lambda: at(2, 0, next_day=True) - timedelta(milliseconds=100)):
                 th.join(5)
         self.assertEqual(len(seen), 1)
-        self.assertLessEqual(seen[0], 0.1)
+        self.assertGreater(seen[0], engine.FINAL_IO_LIMIT_S - 0.5)
+        self.assertLessEqual(seen[0], engine.FINAL_IO_LIMIT_S)
+
+    def test_a_reply_that_comes_back_after_2am_through_the_broker_counts(self):
+        # The reviewer's probe: the off goes 300 ms before 02:00 and its reply
+        # comes back about 300 ms after it, well inside its 4 s.
+        night = self.owe(DIMMER)
+        self.ha.after_write.append(lambda svc, eid: time.sleep(0.6))
+        for th in engine.final_round(lambda: at(2, 0, next_day=True) - timedelta(milliseconds=300)):
+            th.join(5)
+        engine.record_replies()
+        self.tick(at(2, 0, 30, next_day=True))
+        off = self.action("s1", A.OFF, DIMMER)
+        self.assertEqual(off.state, A.DONE)
+        self.assertEqual(status.summary(at(2, 1, next_day=True))["may_be_on"], [])
+        self.assertEqual(night.pk, off.night_id)
+
+    def test_a_reply_whose_save_fails_is_saved_on_the_next_try(self):
+        # The reviewer's probe: the only success of the last round, and its save
+        # fails once (the database). It's kept and saved once the database is back.
+        from django.db import OperationalError
+        from django.db.models import QuerySet
+        self.owe(DIMMER)
+        for th in engine.final_round(lambda: at(1, 59, 58, next_day=True)):
+            th.join(5)
+        real, failed = QuerySet.update, []
+
+        def once(qs, **kw):
+            if not failed:
+                failed.append(1)
+                raise OperationalError("database is locked")
+            return real(qs, **kw)
+        with mock.patch.object(QuerySet, "update", once), self.assertRaises(OperationalError):
+            engine.record_replies()
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.RETRY)
+        self.tick(at(2, 0, 30, next_day=True))  # given up at 02:00 meanwhile
+        self.assertEqual(engine.record_replies(), 1)
+        self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
+        self.assertEqual(status.summary(at(2, 1, next_day=True))["may_be_on"], [])
 
     def test_probe_4_a_dimmer_ramping_to_its_minimum_keeps_its_off(self):
         # 10 % asked (26), a 35 % minimum: read 45, then 89, 89, and it stays at 89.
@@ -2078,7 +2129,7 @@ class FinalRoundTests(LightsCase):
         may = status.summary(at(2, 1, next_day=True))["may_be_on"]
         self.assertEqual([m["entity_id"] for m in may], [RGB])
 
-    def test_e_a_change_counts_only_after_10_s_and_away_from_how_it_settled(self):
+    def test_e_a_change_counts_only_once_settled_and_away_from_that_reading(self):
         t = at(19, 0)
         b = A(attempted_at=t, pct=10, fingerprint={"state": "on", "brightness": 89})
         on = lambda level: {"state": "on", "attributes": {"brightness": level}}  # noqa: E731
@@ -2089,15 +2140,61 @@ class FinalRoundTests(LightsCase):
         self.assertTrue(engine._could_have_left(b, on(89 + house.CHANGE_SLACK), later))
         self.assertFalse(engine._could_have_left(b, on(200), later))
         self.assertFalse(engine._could_have_left(b, {"state": "off", "attributes": {}}, later))
+        # Not settled yet (no reading since): nothing is someone's change.
+        b.fingerprint = None
+        for st in (on(200), {"state": "off", "attributes": {}}):
+            self.assertTrue(engine._could_have_left(b, st, later + timedelta(hours=1)))
 
-    def test_e_the_baseline_is_the_last_reading_while_settling_and_never_after(self):
+    def test_e_the_baseline_is_the_first_reading_60_s_on_and_never_replaced(self):
         self.enable(one_slot(pct=10))
         self.tick(at(19, 0))
         b = self.action("s1", A.ON, DIMMER)
+        self.assertIsNone(b.fingerprint)  # the confirmation reads are too soon
         t = b.attempted_at
         on = lambda level: {"state": "on", "attributes": {"brightness": level, "supported_color_modes": ["brightness"], "color_mode": "brightness"}}  # noqa: E731,E501
-        engine._note(b, on(60), t + timedelta(seconds=9))
+        engine._note(b, on(60), t + timedelta(seconds=engine.SETTLE_S - 1))
+        self.assertIsNone(b.fingerprint)
+        engine._note(b, {"state": "off", "attributes": {}}, t + timedelta(seconds=engine.SETTLE_S))
+        self.assertIsNone(b.fingerprint)
+        engine._note(b, on(60), t + timedelta(seconds=engine.SETTLE_S))
         self.assertEqual(b.fingerprint["brightness"], 60)
-        engine._note(b, on(200), t + timedelta(seconds=10))  # settled: someone's change
-        self.assertEqual(b.fingerprint["brightness"], 60)
-        self.assertFalse(engine._could_have_left(b, on(200), t + timedelta(seconds=10)))
+        engine._note(b, on(200), t + timedelta(seconds=engine.SETTLE_S + 30))  # someone's change
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint["brightness"], 60)
+        self.assertFalse(engine._could_have_left(b, on(200), t + timedelta(seconds=engine.SETTLE_S + 30)))
+
+    def test_a_dimmer_still_ramping_after_its_confirmation_keeps_its_off(self):
+        # The reviewer's probe: 10 % asked, a minimum of 100; the confirmation
+        # reads see 45, 50, 55 and it reaches 100 only a few seconds later, so no
+        # read during the confirmation sees where it ends up.
+        self.ha.min_level[DIMMER] = 100
+        left = [45, 50, 55]
+
+        def read(ids):
+            s = self.ha.states[DIMMER]
+            if DIMMER in ids and s["state"] == "on":
+                s["attributes"]["brightness"] = left.pop(0) if left else 100
+        self.ha.before_read.append(read)
+        self.enable(one_slot(pct=10))
+        out = self.tick(at(19, 0))
+        self.assertEqual(left, [])
+        # The worker wakes for the settled reading and keeps the light owed.
+        self.assertEqual(out["wake_at"], at(19, 1))
+        night = NightPlan.objects.get()
+        self.assertEqual(engine.owed_lights(night), {DIMMER})
+        self.tick(at(19, 1))
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 100})
+        self.ticks(at(19, 1, 30), at(19, 31))
+        self.assertEqual(self.offs(), [DIMMER])
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+
+    def test_the_settled_reading_carries_on_after_a_restart(self):
+        # Nothing read 60 s on before a restart: the next tick after it takes it.
+        self.enable(one_slot(pct=50))
+        self.tick(at(19, 0))
+        engine._unreadable.clear()
+        engine._read_failed.clear()  # a new process: only what's saved
+        engine.recover()
+        self.assertIsNone(self.action("s1", A.ON, DIMMER).fingerprint)
+        self.tick(at(19, 5))
+        self.assertEqual(self.action("s1", A.ON, DIMMER).fingerprint, {"state": "on", "brightness": 128})

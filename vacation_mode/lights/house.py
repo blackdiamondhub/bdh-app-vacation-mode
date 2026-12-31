@@ -157,11 +157,9 @@ def matches_on(state, pct, was_dimmable):
     return isinstance(b, (int, float)) and abs(b - brightness_for(pct)) <= BRIGHTNESS_SLACK
 
 
-def read_back(entity_id, check, reads=CONFIRM_READS, seen=None):
+def read_back(entity_id, check, reads=CONFIRM_READS):
     """Re-read ``entity_id`` up to ``reads`` times until ``check(state)``.
-    ``seen(state)`` is called with each reading as it comes in (the engine keeps
-    the first one that shows the light on). Returns the last state read (None
-    if none)."""
+    Returns the last state read (None if none)."""
     last = None
     for i in range(reads):
         if i:
@@ -173,8 +171,6 @@ def read_back(entity_id, check, reads=CONFIRM_READS, seen=None):
         if st is None:
             continue
         last = st
-        if seen is not None:
-            seen(st)
         if check(st):
             return st
     return last

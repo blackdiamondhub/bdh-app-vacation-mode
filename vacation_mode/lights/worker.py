@@ -18,6 +18,8 @@ START_DELAY_S = 5
 
 # The rounds' thread looks again this soon after a failure (the database).
 ROUND_RETRY_S = 0.5
+# A reply that couldn't be saved is tried again, waiting longer each time up to this.
+JOURNAL_BACKOFF_MAX_S = 30
 
 _start_lock = threading.Lock()
 _thread = None
@@ -141,14 +143,17 @@ def _journal_loop():
 
     from . import engine
 
+    backoff = ROUND_RETRY_S
     while not _stop.is_set():
         try:
             if engine.record_replies(block=True, timeout=1.0):
                 close_old_connections()
-        except Exception:  # noqa: BLE001 - log and go on
+            backoff = ROUND_RETRY_S
+        except Exception:  # noqa: BLE001 - the reply is back on the queue: try again later
             log.exception("presence lighting: saving a reply before 02:00 failed")
             close_old_connections()
-            _stop.wait(ROUND_RETRY_S)
+            _stop.wait(backoff)
+            backoff = min(JOURNAL_BACKOFF_MAX_S, backoff * 2)
 
 def _recover():
     from django.db import close_old_connections

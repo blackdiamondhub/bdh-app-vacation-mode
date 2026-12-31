@@ -14,14 +14,15 @@ restart picks up where it left off without replaying a start:
   never makes a later write act on what was true a minute ago. Due offs go
   before due starts.
 * The routine owns a light only once it read back what it asked for. What it
-  left (the fingerprint: on, and the brightness if it set one) is the last
-  reading that shows it on within :data:`SETTLE_S` of its write (a dimmer
-  still ramping to its own limit settles there), or the first one after, for
-  a start not read on in that time. Before turning a light off it reads it
-  again. Only values count (:func:`_could_have_left`), and only from
-  :data:`SETTLE_S` after the write: off when it should be on, or a brightness
-  clearly different (more than about 10 %) from that reading, means someone
-  changed it, and it's left alone for the rest of the evening. A start that
+  left (the fingerprint: on, and the brightness if it set one) is the first
+  reading that shows it on at least :data:`SETTLE_S` after its write (a dimmer
+  ramping to its own limit has settled by then); every tick reads the light
+  until it has one (and wakes for it), and a restart carries on from what's
+  saved. Before turning a light off it reads it again. Only values count
+  (:func:`_could_have_left`), and only once that reading exists: off when it
+  should be on, or a brightness clearly different (more than about 10 %) from
+  it, means someone changed it, and it's left alone for the rest of the
+  evening (a change before then is missed: an extra off). A start that
   never confirmed (no reply, not as asked, cut short) still owes its off by
   the same rule (a light not read on since is taken as it is); the light
   being off doesn't settle it before the off went once.
@@ -50,8 +51,9 @@ restart picks up where it left off without replaying a start:
   confirmation never takes another light's last try before 02:00.
 * The tick also says when the worker must wake next (``wake_at``, counted from
   when the tick ended): the next off retry, never past the start of the last
-  minute. A read that fails fast never turns an overdue retry into a busy
-  loop: it waits :data:`RETRY_AFTER`.
+  minute, or the reading that settles a start (:data:`SETTLE_S` after it). A
+  read that fails fast never turns an overdue retry into a busy loop: it
+  waits :data:`RETRY_AFTER`.
 * The last minute before 02:00 (from :data:`FINAL_LEAD` before it) is rounds
   (:func:`final_round`), run by the worker on a thread of its own: every
   :data:`FINAL_ROUND_S` an off goes to every light it owes one
@@ -113,9 +115,10 @@ CONFIRM_LIMIT_S = 3.0
 FINAL_LEAD = timedelta(seconds=60)
 FINAL_ROUND_S = 5.0
 FINAL_IO_LIMIT_S = 4.0
-# A reading this soon after the routine's write is still the light settling
-# (a dimmer ramping to its own limit), never someone's change.
-SETTLE_S = 10
+# Until this long after the routine's write the light may still be settling
+# (a dimmer ramping to its own limit): the first reading after it is what the
+# routine left, and nothing before it is someone's change.
+SETTLE_S = 60
 DEAD = house.DEAD
 
 A = PlanAction
@@ -324,6 +327,13 @@ def wake_at(now):
         if failed is not None and when <= failed:
             when = failed + RETRY_AFTER
         soon.append(min(when, final))
+    # A start still without its settled reading: wake for it (never for one
+    # already overdue; the usual tick reads it, so a failed read can't loop).
+    for b in A.objects.filter(kind=A.ON, state__in=HOLDING, fingerprint__isnull=True,
+                              attempted_at__isnull=False, night__finished=False):
+        when = b.attempted_at + timedelta(seconds=SETTLE_S)
+        if when > now:
+            soon.append(when)
     return min(soon) if soon else None
 
 
@@ -536,8 +546,9 @@ def final_round(clock_now=None):
     or saved first, and it doesn't wait for the replies (they go on
     :data:`_replies`, saved by :func:`record_replies`). The time is taken after
     the lookup, and 02:00 is a fixed point in ``time.monotonic()``: no write
-    starts at or after it, and each call ends :data:`FINAL_IO_LIMIT_S` after the
-    round began at most. Returns the threads."""
+    starts at or after it. Each call gets :data:`FINAL_IO_LIMIT_S` from the
+    round's start for its reply, even past 02:00 (one sent just before it may
+    still confirm). Returns the threads."""
     clock_now = clock_now or clock.now
     owed = [(night, owed_lights(night))
             for night in NightPlan.objects.filter(off_cutoff__gt=clock_now() - FINAL_LEAD,
@@ -548,7 +559,7 @@ def final_round(clock_now=None):
         if not _in_rounds(night, now):
             continue
         cutoff = mono + (night.off_cutoff - now).total_seconds()
-        deadline = min(mono + FINAL_IO_LIMIT_S, cutoff)
+        deadline = mono + FINAL_IO_LIMIT_S  # the reply's own budget, not 02:00
         for eid in sorted(lights):
             th = threading.Thread(target=_send_off, args=(night.pk, eid, cutoff, deadline, clock_now),
                                   name="presence-lighting-round", daemon=True)
@@ -571,7 +582,9 @@ def record_replies(block=False, timeout=None):
     """Save the rounds' replies. A reply that the off went (even one back after
     02:00) counts the light off: its offs still open (owed, or given up at
     02:00) are done, and a start it owned is done. Anything else is only logged.
-    ``block`` waits up to ``timeout`` for the first reply. Returns how many it saved."""
+    A save that fails puts the reply back on the queue (it's never dropped) and
+    raises; the caller tries again later. ``block`` waits up to ``timeout`` for
+    the first reply. Returns how many it saved."""
     n = 0
     while True:
         try:
@@ -583,12 +596,17 @@ def record_replies(block=False, timeout=None):
             log.warning("presence lighting: the off for %s before 02:00 didn't go (%s): %s",
                         eid, outcome, err)
             continue
-        offs = A.objects.filter(night_id=night_pk, kind=A.OFF, entity_id=eid,
-                                pair__state__in=(A.ATTEMPTING,) + HOLDING,
-                                state__in=A.PENDING + (A.ATTEMPTING, A.UNCONFIRMED, A.BLOCKED))
-        ons = list(offs.filter(pair__state=A.OWNED).values_list("pair_id", flat=True))
-        offs.update(state=A.DONE, reason="", done_at=at, next_try=None)
-        A.objects.filter(pk__in=ons, state=A.OWNED).update(state=A.DONE, reason="")
+        try:
+            with transaction.atomic():
+                offs = A.objects.filter(night_id=night_pk, kind=A.OFF, entity_id=eid,
+                                        pair__state__in=(A.ATTEMPTING,) + HOLDING,
+                                        state__in=A.PENDING + (A.ATTEMPTING, A.UNCONFIRMED, A.BLOCKED))
+                ons = list(offs.filter(pair__state=A.OWNED).values_list("pair_id", flat=True))
+                offs.update(state=A.DONE, reason="", done_at=at, next_try=None)
+                A.objects.filter(pk__in=ons, state=A.OWNED).update(state=A.DONE, reason="")
+        except Exception:
+            _replies.put((night_pk, eid, outcome, err, at))
+            raise
 
 
 _confirming = []  # a confirmation read still waiting for its reply (at most one)
@@ -845,8 +863,7 @@ def _start(t, a):
         a.save(update_fields=["last_error"])
         return _end(a, A.UNCONFIRMED, "no_reply")
 
-    back = house.read_back(a.entity_id, lambda s: house.matches_on(s, a.pct, dim),
-                           seen=lambda s: _note(a, s, t.now()))
+    back = house.read_back(a.entity_id, lambda s: house.matches_on(s, a.pct, dim))
     if back is None or not house.matches_on(back, a.pct, dim):
         return _end(a, A.UNCONFIRMED, "not_confirmed")
     a.state, a.reason, a.done_at = A.OWNED, "", t.now()
@@ -900,42 +917,29 @@ def _settling(b, now):
 
 
 def _could_have_left(b, st, now):
-    """Start ``b`` could have left its light as ``st`` (seen at ``now``): still
-    within :data:`SETTLE_S` of its write, or on and as it settled (the last
-    reading in that time, whatever level a dimmer's own limits held it at; see
-    :func:`_note`). Anything else is someone's change. Not read on since its
-    write (an unconfirmed start): this reading is what it left, so it could."""
-    if _settling(b, now):
+    """Start ``b`` could have left its light as ``st`` (seen at ``now``): it
+    has no settled reading yet (:func:`_note`; nothing before it is someone's
+    change), or ``st`` is on and as that reading (a brightness within about
+    10 %). Anything else is someone's change."""
+    if _settling(b, now) or not b.fingerprint:
         return True
-    if (st or {}).get("state") != "on":
-        return False
-    fp = b.fingerprint
-    if not fp:
-        return True
-    levels = [fp.get("brightness")] + list(fp.get("seen") or ())
-    return any(not house.changed({**fp, "brightness": level}, st) for level in levels)
+    return (st or {}).get("state") == "on" and not house.changed(b.fingerprint, st)
 
 
 def _note(b, st, now):
-    """A reading of start ``b``'s light: if it's on, it's what ``b`` left while
-    the light is settling (the last such reading wins; the other levels it
-    showed meanwhile are kept as ``seen``), or the first one after."""
-    old = b.fingerprint
-    if (st or {}).get("state") != "on" or (old and not _settling(b, now)):
+    """A reading of start ``b``'s light: the first one that shows it on at
+    least :data:`SETTLE_S` after its write is what ``b`` left (saved; never
+    replaced)."""
+    if b.fingerprint or _settling(b, now) or (st or {}).get("state") != "on":
         return
-    fp = house.fingerprint(st, set_brightness=bool(b.pct) and house.dimmable(st))
-    seen = set((old or {}).get("seen") or ()) | {(old or {}).get("brightness")}
-    seen -= {None, fp.get("brightness")}
-    if seen and "brightness" in fp:
-        fp["seen"] = sorted(seen)
-    if fp != old:
-        b.fingerprint = fp
-        b.save(update_fields=["fingerprint"])
+    b.fingerprint = house.fingerprint(st, set_brightness=bool(b.pct) and house.dimmable(st))
+    b.save(update_fields=["fingerprint"])
 
 
 def _observe_starts(night, states, now):
-    """The tick's read: note what each unconfirmed start's light shows."""
-    for b in night.actions.filter(kind=A.ON, state=A.UNCONFIRMED, entity_id__in=list(states)):
+    """The tick's read: the settled reading of each start that still needs one."""
+    for b in night.actions.filter(kind=A.ON, state__in=HOLDING, fingerprint__isnull=True,
+                                  entity_id__in=list(states)):
         _note(b, states.get(b.entity_id), now)
 
 def _relinquish(night, on, off, now):
@@ -984,6 +988,7 @@ def _stop(t, a):
     if st is None or st.get("state") in DEAD:
         # Can't see it: keep ownership and look again shortly (until 02:00).
         return _retry(a, now, "unreadable")
+    _note(on, st, now)  # its settled reading, if this is it
     uncertain = on.state == A.UNCONFIRMED
     is_off = st.get("state") == "off"
     if is_off and a.tries:
@@ -1007,7 +1012,6 @@ def _stop(t, a):
         # _could_have_left), or as a later uncertain start could have, so the
         # off goes; a clear change from that is someone's, and it's let go.
         # Off: that start may still land, so the off goes once anyway.
-        _note(on, st, now)
         explained = is_off or _could_have_left(on, st, now) or _uncertain_explains(night, on, st, now)
         if not explained:
             return _relinquish(night, on, a, now)
