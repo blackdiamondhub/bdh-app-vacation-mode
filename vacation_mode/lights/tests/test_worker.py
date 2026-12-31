@@ -1,4 +1,5 @@
 """When the background worker starts, and that it survives failures."""
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from django.test import SimpleTestCase
@@ -42,3 +43,20 @@ class RunOnceTests(SimpleTestCase):
         with mock.patch("vacation_mode.lights.engine.tick", return_value={}), \
                 mock.patch("django.db.close_old_connections"):
             self.assertTrue(worker.run_once())
+
+
+class NextWaitTests(SimpleTestCase):
+    now = datetime(2026, 12, 31, 9, 59, 28, tzinfo=timezone.utc)
+
+    def test_usual_half_minute(self):
+        self.assertEqual(worker.next_wait({"wake_at": None}, self.now), worker.TICK_S)
+        self.assertEqual(worker.next_wait({}, self.now), worker.TICK_S)
+
+    def test_sooner_when_the_tick_asks(self):
+        self.assertEqual(worker.next_wait({"wake_at": self.now + timedelta(seconds=17)}, self.now), 17)
+
+    def test_never_later_than_usual(self):
+        self.assertEqual(worker.next_wait({"wake_at": self.now + timedelta(minutes=5)}, self.now), worker.TICK_S)
+
+    def test_never_a_busy_loop(self):
+        self.assertEqual(worker.next_wait({"wake_at": self.now - timedelta(seconds=5)}, self.now), 0.5)

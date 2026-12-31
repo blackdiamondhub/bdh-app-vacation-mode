@@ -33,13 +33,20 @@ restart picks up where it left off without replaying a start:
   still to come (never one that's already due), but only while the lodge is
   still away and nothing else ended the night (a Home or Preheat seen while it
   was off, at any time tonight including before the first slot, by the worker
-  or at the switch, keeps them ended).
+  or at the switch, keeps them ended, even when that mode was already the one
+  on record before it was turned off: every reading counts, not just changes).
 * A tick takes no new start after :data:`TICK_BUDGET_S`; the rest goes on the
   next tick. Offs are never held back by the budget. They're confirmed together
   with one read after every write of the tick is out, waited for at most
   :data:`CONFIRM_LIMIT_S`, and checked again on the next tick if they don't show
   yet. Offs whose retry came due meanwhile go before the tick ends, so a slow
   confirmation never takes another light's last try before 02:00.
+* The tick also says when the worker must wake next (``wake_at``): the next off
+  retry, and a last pass :data:`FINAL_LEAD` before 02:00 while any off is still
+  owed, in which every one of them is tried whatever its retry time. That
+  schedule comes from the saved offs, not from how long a confirmation takes,
+  and a confirmation still waiting for its reply never holds up a write (the
+  next one is just skipped until it answers).
 * A light shared by two slots: when the later slot reads it off and turns it
   on, the earlier slot's off is done. An off is never sent while a later slot
   has the light.
@@ -74,6 +81,10 @@ BASE_IDS = frozenset({house.OCCUPANCY, house.AWAY_FLAG, house.SUN})
 # comes later is ignored, and the next tick reads the light again), so a slow
 # confirmation never uses up another light's last retry before 02:00.
 CONFIRM_LIMIT_S = 3.0
+# The worker's last pass before 02:00 starts this long before it, whatever the
+# tick rhythm or a confirmation still outstanding; in it every off still owed is
+# tried, even one whose next retry would be after 02:00.
+FINAL_LEAD = timedelta(seconds=15)
 DEAD = house.DEAD
 
 A = PlanAction
@@ -193,8 +204,10 @@ def revive_starts(now=None, occupancy=None):
     now = now or clock.now()
     n = 0
     for night in NightPlan.objects.filter(finished=False):
-        if occupancy is not None and occupancy != night.occupancy:
-            _transition(night, occupancy, now)  # a Home or Preheat now ends the night's starts
+        if occupancy is not None:
+            if occupancy != night.occupancy:
+                _transition(night, occupancy, now)
+            _observe(night, occupancy, now)  # a Home or Preheat now ends the night's starts
     if occupancy != "away":
         return 0
     qs = A.objects.filter(kind=A.ON, state=A.CANCELLED, reason="turned_off", night__finished=False,
@@ -244,7 +257,26 @@ def tick(now=None):
 
     for night in NightPlan.objects.filter(finished=False).order_by("evening"):
         out["occupancy"] = _run_night(night, clock_now, tz is not None, over)
+    out["wake_at"] = wake_at(clock_now())
     return out
+
+
+def wake_at(now):
+    """When the worker must run next, if sooner than its usual half minute: the
+    next off retry that comes due, and the last pass before 02:00 (:data:`FINAL_LEAD`)
+    while an off is still owed. None when nothing needs an early wake."""
+    soon = []
+    offs = A.objects.filter(kind=A.OFF, state__in=A.PENDING, pair__state=A.OWNED,
+                            night__finished=False).select_related("night")
+    for a in offs:
+        cutoff = a.night.off_cutoff
+        if now >= cutoff:
+            continue
+        final = cutoff - FINAL_LEAD
+        if now >= final:
+            continue  # the last pass ran (it tries every off still owed)
+        soon.append(min(max(a.due, a.next_try or a.due), final))
+    return min(soon) if soon else None
 
 
 def _pending(night):
@@ -351,8 +383,9 @@ def _one(t, a):
     a.refresh_from_db()
     if a.state not in A.PENDING:
         return
-    if a.kind == A.OFF and a.next_try is not None and a.next_try > t.now():
-        return
+    if a.kind == A.OFF and a.next_try is not None and a.next_try > t.now() \
+            and t.now() < t.night.off_cutoff - FINAL_LEAD:
+        return  # (in the last pass before 02:00 every off still owed is tried)
     try:
         (_stop if a.kind == A.OFF else _start)(t, a)
     except Exception:  # noqa: BLE001 - settle it now, not at the next restart
@@ -431,6 +464,7 @@ def _see(night, states, now):
         night.save(update_fields=["ha_down_since"])
     if occ != night.occupancy:
         _transition(night, occ, now)
+    _observe(night, occ, now)
 
 
 def _end(a, state, reason="", now=None):
@@ -499,6 +533,19 @@ def _evening_begun(night, now):
     return first is not None and first <= now
 
 
+def _observe(night, occ, now):
+    """Every reading of the lodge mode, changed or not. A Home or Preheat seen
+    while the routine is off (at any time tonight, before the first slot too,
+    and even if the mode was already that before it was turned off) means its
+    cancelled starts can't come back when it's turned on again."""
+    if occ in ("home", "preheat"):
+        for a in _revivable(night, now):
+            _end(a, A.CANCELLED, occ)
+            off = _partner(a)
+            if off is not None and off.state == A.NOT_NEEDED and off.reason == "turned_off":
+                _end(off, A.NOT_NEEDED, occ)
+
+
 def _transition(night, occ, now):
     old = night.occupancy
     log.info("presence lighting: occupancy %s -> %s", old or "(first reading)", occ)
@@ -509,14 +556,6 @@ def _transition(night, occ, now):
         # even if it's away again later, and even if the routine is turned back
         # on (starts cancelled by turning it off can't come back any more).
         cancel_starts(occ, nights=[night])
-    if occ in ("home", "preheat"):
-        # Seen while the routine was off (at any time tonight, before the first
-        # slot too): its cancelled starts can't come back when it's turned on.
-        for a in _revivable(night, now):
-            _end(a, A.CANCELLED, occ)
-            off = _partner(a)
-            if off is not None and off.state == A.NOT_NEEDED and off.reason == "turned_off":
-                _end(off, A.NOT_NEEDED, occ)
     owned_offs = night.actions.filter(kind=A.OFF, state__in=A.PENDING, pair__state=A.OWNED)
     if occ == "home":
         # People are there: let go of everything, no writes.
@@ -535,6 +574,7 @@ def _look(t, a):
     occ = house.occupancy(states)
     if occ != t.night.occupancy:
         _transition(t.night, occ, t.now())
+    _observe(t.night, occ, t.now())
     a.refresh_from_db()
     return occ, states
 

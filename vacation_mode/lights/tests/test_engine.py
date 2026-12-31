@@ -9,7 +9,7 @@ from bdh_sdk.rpc import PermissionDenied
 
 from vacation_mode.models import LightsConfig, NightPlan, PlanAction as A
 
-from .. import clock, engine, house, plan
+from .. import clock, engine, house, plan, worker
 from .base import (DEFAULT_LIGHTS, DIMMER, HUB_USER, ONOFF, PICK, RGB, WINTER, LightsCase, local,
                    one_slot)
 
@@ -1256,6 +1256,96 @@ class RetryWindowTests(LightsCase):
         self.assertEqual(self.action("s1", A.OFF, DIMMER).state, A.DONE)
 
 
+class FinalPassTests(LightsCase):
+    """The worker wakes for an off retry and for its last pass before 02:00 on
+    its own schedule: a confirmation still waiting for its reply never moves it."""
+
+    def both_on(self):
+        slots = one_slot()
+        slots[0]["lights"].append({"entity_id": RGB, "pct": 30})
+        self.enable(slots)
+        self.tick(at(19, 0))
+
+    def rgb_retry(self, sent, next_try):
+        # RGB's off went out at ``sent`` and got no reply (it didn't happen).
+        A.objects.filter(slot="s1", kind=A.OFF, entity_id=RGB).update(
+            state=A.RETRY, reason="no_reply", tries=1, attempted_at=sent, next_try=next_try)
+
+    def hang_dimmer_confirmation(self, seconds):
+        self._patch("vacation_mode.lights.engine.CONFIRM_LIMIT_S", 0.2)
+        self.addCleanup(lambda: [th.join(10) for th in list(engine._confirming)])
+        hung = []
+
+        def hanging_reply(ids):
+            if not hung and DIMMER in ids and self.ha.light_writes("turn_off", DIMMER):
+                hung.append(1)
+                time.sleep(seconds)  # a real delay: the reply is still on its way
+        self.ha.before_read.append(hanging_reply)
+        return hung
+
+    def run_worker(self, start, until):
+        """The worker's loop on lodge time: each wake comes from the last tick."""
+        t, wakes = start, []
+        while t < until:
+            wakes.append(t)
+            out = self.tick(t)
+            t = t + timedelta(seconds=worker.next_wait(out, now=t))
+        return wakes
+
+    def test_outstanding_confirmation_doesnt_cost_another_light_its_last_off(self):
+        self.both_on()
+        # RGB's off got no reply; it's tried again from 1:59:45, after the next
+        # half-minute tick would have been (2:00 and later).
+        self.rgb_retry(at(1, 58, 45, next_day=True), at(1, 59, 45, next_day=True))
+        hung = self.hang_dimmer_confirmation(4)
+        first = at(1, 59, 28, next_day=True)
+        out = self.tick(first)
+        self.assertTrue(hung, "the slow read never happened")
+        self.assertTrue(engine._confirming and engine._confirming[0].is_alive(), "the reply came already")
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertLessEqual(out["wake_at"], at(1, 59, 45, next_day=True))
+        wakes = self.run_worker(first + timedelta(seconds=worker.next_wait(out, now=first)),
+                                at(1, 59, 46, next_day=True))
+        self.assertTrue(engine._confirming[0].is_alive(), "the reply should still be outstanding")
+        self.assertLess(wakes[-1], at(2, 0, next_day=True))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, RGB])
+        self.assertFalse(self.ha.is_on(RGB))
+        for th in list(engine._confirming):
+            th.join(10)
+        self.tick(at(1, 59, 55, next_day=True))
+        for eid in (DIMMER, RGB):
+            self.assertEqual(self.action("s1", A.OFF, eid).state, A.DONE, eid)
+
+    def test_last_pass_tries_an_off_whose_retry_would_be_after_two(self):
+        self.both_on()
+        # RGB's off got no reply; its next retry would be after 02:00.
+        self.rgb_retry(at(1, 59, 10, next_day=True), at(2, 0, 10, next_day=True))
+        out = self.tick(at(1, 59, 25, next_day=True))
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER])
+        self.assertEqual(out["wake_at"], at(1, 59, 45, next_day=True))  # the last pass
+        self.assertEqual(worker.next_wait(out, now=at(1, 59, 25, next_day=True)), 20)
+        out = self.tick(out["wake_at"])
+        self.assertEqual([w[1] for w in self.ha.light_writes("turn_off")], [DIMMER, RGB])
+        self.assertFalse(self.ha.is_on(RGB))
+        self.assertIsNone(out["wake_at"])
+
+    def test_a_slow_refused_light_probe_waits_for_an_eligible_off(self):
+        # Slot A's off is due; slot B's light can't be read (its start is later).
+        self.enable(one_slot() + one_slot(RGB, window=("19:45", "19:45"), sid="s2", name="B"))
+        self.tick(at(19, 0))
+        self.ha.deny_read = {RGB}
+        order = []
+
+        def probe(ids):
+            if set(ids) == {RGB}:
+                order.append("probe")
+                self.elapsed += 20  # a slow probe
+        self.ha.before_read.append(probe)
+        self.ha.after_write.append(lambda svc, eid: order.append(f"{svc} {eid}"))
+        self.tick(at(19, 30))
+        self.assertEqual(order, [f"turn_off {DIMMER}", "probe"])
+
+
 class RefusedReadSpanningAStartTests(LightsCase):
     """A start whose light wasn't read before its time (the read came back refused
     after it) expires, even if a fallback read works or the light can be read
@@ -1381,6 +1471,29 @@ class ReviveAfterAModeChangeTests(LightsCase):
 
     def test_preheat_before_the_first_slot(self):
         self.off_before_the_first_slot("preheat")
+
+    def same_mode_before_and_while_off(self, occ):
+        self.enable(two_slots(second=RGB))
+        self.ha.occupancy(occ)
+        self.tick(at(17, 0))  # recorded while on
+        LightsConfig.objects.update(enabled=False)
+        engine.cancel_starts("turned_off", now=at(17, 5))
+        self.tick(at(17, 30))  # seen again while off: no change in mode
+        self.ha.occupancy("away")
+        self.tick(at(18, 0))
+        self.enable()
+        self.assertEqual(engine.revive_starts(at(18, 30), occupancy="away"), 0)
+        self.ticks(at(18, 30), at(20, 0), timedelta(minutes=1))
+        self.assertEqual(self.ha.light_writes("turn_on"), [])
+        for slot, eid in (("a", DIMMER), ("b", RGB)):
+            on = self.action(slot, A.ON, eid)
+            self.assertEqual((on.state, on.reason), (A.CANCELLED, occ))
+
+    def test_home_already_recorded_then_seen_while_off(self):
+        self.same_mode_before_and_while_off("home")
+
+    def test_preheat_already_recorded_then_seen_while_off(self):
+        self.same_mode_before_and_while_off("preheat")
 
     def test_home_before_the_first_slot_with_it_left_on_still_runs(self):
         # Ordinary pre-evening behaviour: never turned off, the lodge back to away.

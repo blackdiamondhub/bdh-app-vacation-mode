@@ -44,20 +44,32 @@ def is_server(argv=None, environ=None):
 
 
 def run_once():
-    """One guarded tick. Returns True when it worked."""
+    """One guarded tick. Returns its result (truthy) when it worked."""
     from django.db import close_old_connections
 
     from . import engine
 
     close_old_connections()
     try:
-        engine.tick()
-        return True
+        return {"wake_at": None, **(engine.tick() or {})}
     except Exception:  # noqa: BLE001 - log and go on; the next tick reads again
         log.exception("presence lighting: tick failed")
         return False
     finally:
         close_old_connections()
+
+
+def next_wait(out, now=None):
+    """Seconds until the next tick: the usual half minute, or sooner when the
+    tick asked for it (an off retry coming due, the last pass before 02:00). A
+    confirmation still waiting for its reply never pushes this back."""
+    from . import clock
+
+    when = (out or {}).get("wake_at")
+    if when is None:
+        return TICK_S
+    secs = (when - (now or clock.now())).total_seconds()
+    return max(0.5, min(TICK_S, secs))
 
 
 def _recover():
@@ -89,8 +101,9 @@ def _loop():
         backoff = min(BACKOFF_MAX_S, backoff * 2)
     backoff = TICK_S
     while not _stop.is_set():
-        if run_once():
-            backoff, wait = TICK_S, TICK_S
+        out = run_once()
+        if out is not False:
+            backoff, wait = TICK_S, next_wait(out)
         else:
             wait, backoff = backoff, min(BACKOFF_MAX_S, backoff * 2)
         _stop.wait(wait)
