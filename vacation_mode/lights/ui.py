@@ -505,14 +505,40 @@ def _note(tone, text, link=None, href=None, top=False):
     return {"tone": tone, "text": text, "link": link, "href": href, "top": top}
 
 
+def _maybe_on_note(n, off_state, off_reason="", top=False):
+    """The one wording for a light that may be on, picked by its off's state, in
+    the timeline's row and in the notes above it alike (``top``: the notes; only
+    case 3 differs, by its last sentence). After 02:00 an off still owed reads
+    as unconfirmed or blocked (``status._as_of``), so its state says which side
+    of 02:00 it's on.
+
+    1. The off is still owed, before 02:00 (its start didn't confirm): it still goes.
+    2. The off isn't allowed any more, before 02:00: only that, with its link.
+    3. After 02:00, the off wasn't confirmed.
+    4. After 02:00, the off wasn't allowed.
+    5. Changed by hand (the off was let go of), or the off confirmed: None.
+    """
+    if off_state in (A.RELINQUISHED, A.DONE):
+        return None
+    if off_state == A.BLOCKED:
+        return _note("wn", f"{n} couldn’t be turned off because it isn’t allowed any more. It may still be on.")
+    if off_state == A.RETRY and off_reason == "not_allowed":
+        return _note("wn", _blocked_off_text(n), "Choose lights", HUB_MANAGE, True)
+    if off_state is None or off_state in A.PENDING + (A.ATTEMPTING,):
+        return _note("wn", f"{n} didn’t confirm it turned on, so it may be on. "
+                           "The routine will still turn it off, by 2:00 AM at the latest.")
+    text = f"Couldn’t confirm {n} turned off. Tried until 2:00 AM."
+    return _note("wn", f"{text} Check it in Home Assistant." if top else text)
+
+
 def _may_be_on_text(item, names):
+    """The note above the timeline for one of ``status`` ``may_be_on`` (None: no note)."""
     n = names.get(item["entity_id"])
     if item["why"] == "start_unconfirmed":
-        return (f"{n} didn’t confirm it turned on. It may be on, and the routine won’t turn it off. "
-                "Check it in Home Assistant.")
-    if item["why"] == A.BLOCKED:
-        return f"{n} couldn’t be turned off because it isn’t allowed any more. It may still be on."
-    return f"Couldn’t confirm {n} turned off. Tried until 2:00 AM. Check it in Home Assistant."
+        note = _maybe_on_note(n, item.get("off_state"), item.get("off_reason") or "", top=True)
+    else:
+        note = _maybe_on_note(n, item["why"], top=True)
+    return note
 
 
 def _blocked_off_text(n):
@@ -583,16 +609,11 @@ def _row(s, names, tz, relinq):
                 flags.append(_note("neu", _not_on_text(n, li["reason"])))
         elif li["reason"] == "not_allowed":
             flags.append(_note("wn", f"{n} isn’t allowed any more.", "Choose lights", HUB_MANAGE, True))
-        elif li["state"] == A.UNCONFIRMED:
-            flags.append(_note("wn", f"{n} didn’t confirm it turned on. It may be on, "
-                                     "and the routine won’t turn it off. Check it in Home Assistant."))
-        elif li["off_state"] == A.BLOCKED:
-            flags.append(_note("wn", f"{n} couldn’t be turned off because it isn’t allowed any more. "
-                                     "It may still be on."))
-        elif li["off_state"] == A.RETRY and li.get("off_reason") == "not_allowed":
-            flags.append(_note("wn", _blocked_off_text(n), "Choose lights", HUB_MANAGE, True))
-        elif li["off_state"] == A.UNCONFIRMED:
-            flags.append(_note("wn", f"Couldn’t confirm {n} turned off. Tried until 2:00 AM."))
+        elif li["state"] == A.UNCONFIRMED or li["off_state"] in (A.BLOCKED, A.UNCONFIRMED) or (
+                li["off_state"] == A.RETRY and li.get("off_reason") == "not_allowed"):
+            note = _maybe_on_note(n, li["off_state"], li.get("off_reason") or "")
+            if note:
+                flags.append(note)
         elif li["off_state"] == A.RETRY:
             flags.append(_note("neu", f"Trying again to turn off {n}."))
         elif li["reason"] == "already_on":
@@ -661,9 +682,9 @@ def card(now=None):
         ids.update(li["entity_id"] for li in sl["lights"])
     ids.update(i["entity_id"] for i in s["may_be_on"])
     names = light_names(ids) if ids else {}
-    may = [_note("wn", _may_be_on_text(i, names)) for i in s["may_be_on"]]
     blocked = [_note("wn", _blocked_off_text(names[i["entity_id"]]), "Choose lights", HUB_MANAGE, True)
                for i in s["blocked_offs"]]
+    may = [m for m in (_may_be_on_text(i, names) for i in s["may_be_on"]) if m and m not in blocked]
 
     def cleanup(owned=True):
         """What it still has to turn off, and what may be on: shown first."""

@@ -154,9 +154,14 @@ def _fill(out, night, actions):
     for a in actions:
         if a.kind == A.ON and still_owned(a):
             out["on_now"].append({"entity_id": a.entity_id, "pct": a.pct, "slot": a.slot})
-        if a.kind == A.ON and a.state == A.UNCONFIRMED and getattr(off_of.get(a.id), "state", None) != A.DONE:
-            # (A start that never confirmed whose off then confirmed is off.)
-            out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": "start_unconfirmed"})
+        if a.kind == A.ON and a.state == A.UNCONFIRMED and getattr(off_of.get(a.id), "state", None) not in (
+                A.DONE, A.RELINQUISHED):
+            # (A start that never confirmed whose off then confirmed is off; one
+            # changed by hand is left as it is, which the card says separately.)
+            off = off_of.get(a.id)
+            out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": "start_unconfirmed",
+                                     "off_state": getattr(off, "state", None),
+                                     "off_reason": getattr(off, "reason", "")})
         if a.kind == A.OFF and a.state in (A.UNCONFIRMED, A.BLOCKED) and not _after_unconfirmed(a, actions):
             out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": a.state})
         if a.kind == A.OFF and a.state == A.RETRY and a.reason == "not_allowed":

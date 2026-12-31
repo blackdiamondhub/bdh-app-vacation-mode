@@ -542,12 +542,29 @@ class PresenceLightingBrowserTests(LightsSetup, StaticLiveServerTestCase):
         self.ha.ignore.add("light.dining_room_chandelier")
         self.evening()
         card = self.card_state("not_confirmed_on", "Not confirmed")
-        self.assertIn("It may be on, and the routine won’t turn it off. Check it in Home Assistant.", card.text)
+        want = ("Dining Room Chandelier didn’t confirm it turned on, so it may be on. "
+                "The routine will still turn it off, by 2:00 AM at the latest.")
+        self.assertIn(want, card.text)
+        self.assertNotIn("won’t turn it off", card.text)
         for w, h in ((1440, 900), (1024, 768)):
             self.size(w, h)
             self.open("/vacation_mode/", "#li-slot #livedin")
             self.layout_ok(f"not confirmed {w}")
             self.tags_ok(f"not confirmed {w}")
+        # The night theme (the hub's 18:00-06:00 look), at the screen's and a phone's size.
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(night=w):
+                self.size(w, h)
+                card = self.open("/vacation_mode/", "#li-slot #livedin")
+                self.driver.execute_script("document.body.classList.add('theme-night')")
+                self.assertIn(want, card.text)
+                self.layout_ok(f"not confirmed night {w}")
+                # The flag itself in view (on a phone the card is below the fold).
+                self.driver.execute_script(
+                    "const el = [...document.querySelectorAll('#livedin *')].find("
+                    "e => e.children.length === 0 && e.textContent.includes('confirm it turned on'));"
+                    "if (el) el.scrollIntoView({block: 'center'});")
+                self.shot("state_not_confirmed_on_night", w, h)
         return card
 
     def test_state_not_confirmed_off(self):

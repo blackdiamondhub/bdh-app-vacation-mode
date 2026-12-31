@@ -451,6 +451,109 @@ class CleanupStatusTests(UiCase):
         self.assertEqual([(i["entity_id"], i["why"]) for i in s["may_be_on"]], [(DIMMER, A.UNCONFIRMED)])
         self.assert_may_be_on(ui.card(now=now))
 
+
+class MayBeOnWordsTests(UiCase):
+    """The approved words for a light that may be on, one per case of its off
+    (UX on #11), in the row and in the notes above the timeline. A start that
+    didn't confirm still owes its off, so nothing says the routine won't turn it off."""
+
+    def setUp(self):
+        super().setUp()
+        self.n = None
+
+    def unconfirmed_start(self):
+        self.enable(one_slot())
+        self.ha.ignore.add(DIMMER)  # the start never shows
+        self.tick(at(19))
+        self.assertEqual(self.action("s1", A.ON, DIMMER).state, A.UNCONFIRMED)
+        self.n = ui.light_names([DIMMER])[DIMMER]
+
+    def set_off(self, state, reason=""):
+        off = self.action("s1", A.OFF, DIMMER)
+        A.objects.filter(pk=off.pk).update(state=state, reason=reason)
+
+    def words(self, now):
+        """(card, the light's row flags, the warning notes above the timeline).
+        The timeline shows while the night runs; the notes above it show with the
+        switch off (or once the night is over, when there's no timeline)."""
+        c = ui.card(now=now)
+        row = [f["text"] for f in c["rows"][0]["flags"]] if c["rows"] else []
+        LightsConfig.objects.update(enabled=False)
+        top_card = ui.card(now=now)
+        LightsConfig.objects.update(enabled=True)
+        top = [n["text"] for n in top_card["notes"] if n["tone"] == "wn"]
+        return c, row, top, top_card
+
+    def test_1_off_still_owed_before_two(self):
+        self.unconfirmed_start()
+        want = (f"{self.n} didn’t confirm it turned on, so it may be on. "
+                "The routine will still turn it off, by 2:00 AM at the latest.")
+        for now in (at(19, 5), at(1, 59, next_day=True)):
+            with self.subTest(now=now):
+                c, row, top, tc = self.words(now)
+                self.assertEqual(row, [want])
+                self.assertEqual(top, [want])
+                self.assertEqual(c["rows"][0]["tag"], "Not confirmed")
+                for card in (c, tc):
+                    self.assertNotIn("won’t turn it off", texts(card))
+                    self.assertNotIn("owner", texts(card))
+        self.assertEqual(ui._maybe_on_note(self.n, A.PLANNED)["text"], want)
+
+    def test_2_off_not_allowed_before_two_shows_only_the_blocked_note(self):
+        self.unconfirmed_start()
+        self.set_off(A.RETRY, "not_allowed")
+        want = f"{self.n} can’t be turned off because it isn’t allowed any more. It keeps trying until 2:00 AM."
+        c, row, top, tc = self.words(at(19, 40))
+        self.assertEqual(row, [want])
+        self.assertEqual(c["rows"][0]["flags"][0]["link"], "Choose lights")
+        self.assertEqual(top, [want])  # once: the blocked list's note, not a second one
+        for card in (c, tc):
+            self.assertNotIn("will still turn it off", texts(card))
+            self.assertNotIn("didn’t confirm it turned on", texts(card))
+
+    def test_3_off_unconfirmed_after_two(self):
+        self.unconfirmed_start()
+        now = at(2, 0, 30, next_day=True)  # the off is still owed; past 02:00 it reads unconfirmed
+        want_top = f"Couldn’t confirm {self.n} turned off. Tried until 2:00 AM. Check it in Home Assistant."
+        for saved in (False, True):  # before and after the worker saves it as unconfirmed
+            with self.subTest(saved=saved):
+                if saved:
+                    self.set_off(A.UNCONFIRMED, "not_confirmed")
+                c, row, top, tc = self.words(now)
+                self.assertEqual([n["text"] for n in c["notes"] if n["tone"] == "wn"], [want_top])
+                self.assertEqual(top, [want_top])
+                for card in (c, tc):
+                    self.assertNotIn("will still turn it off", texts(card))
+                    self.assertNotIn("didn’t confirm it turned on", texts(card))
+        self.assertEqual(ui._maybe_on_note(self.n, A.UNCONFIRMED)["text"],
+                         f"Couldn’t confirm {self.n} turned off. Tried until 2:00 AM.")
+
+    def test_4_off_blocked_after_two(self):
+        self.unconfirmed_start()
+        self.set_off(A.RETRY, "not_allowed")
+        want = f"{self.n} couldn’t be turned off because it isn’t allowed any more. It may still be on."
+        c, row, top, tc = self.words(at(2, 0, 30, next_day=True))
+        self.assertEqual([n["text"] for n in c["notes"] if n["tone"] == "wn"], [want])
+        self.assertEqual(top, [want])
+        self.assertEqual(ui._maybe_on_note(self.n, A.BLOCKED)["text"], want)
+        for card in (c, tc):
+            self.assertNotIn("keeps trying", texts(card))
+
+    def test_5_changed_by_hand_has_no_may_be_on(self):
+        self.unconfirmed_start()
+        self.set_off(A.RELINQUISHED, "changed")
+        for now in (at(19, 40), at(2, 0, 30, next_day=True)):
+            with self.subTest(now=now):
+                for card in self.words(now)[::3]:
+                    t = texts(card)
+                    self.assertNotIn("may be on", t)
+                    self.assertNotIn("may still be on", t)
+                    self.assertNotIn("Couldn’t confirm", t)
+                    self.assertNotIn("didn’t confirm it turned on", t)
+        for state in (A.RELINQUISHED, A.DONE):
+            self.assertIsNone(ui._maybe_on_note(self.n, state, "changed"))
+            self.assertIsNone(ui._maybe_on_note(self.n, state, "changed", top=True))
+
 class BackOnTests(UiCase):
     def test_back_on_after_the_last_start_says_tomorrow(self):
         slots = one_slot(name="Dinner") + one_slot(RGB, window=("19:40", "19:40"), sid="s2", name="Late")
