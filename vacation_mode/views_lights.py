@@ -4,15 +4,24 @@ the app. The settings pages only assign lights the admin already allowed on
 the hub's Manage page; they can't grant anything."""
 from urllib.parse import urlencode
 
+from bdh_sdk.rpc import PermissionDenied
 from django.db import transaction
 from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 
-from .lights import engine, plan, ui
+from .lights import engine, house, plan, ui
 from .models import LightsConfig
 from .views import admin_required
+
+
+def _occupancy_now():
+    """The lodge mode right now ('away', 'home', ...), or None if it can't be read."""
+    try:
+        return house.occupancy(house.read(engine.BASE_IDS))
+    except (house.HADown, PermissionDenied):
+        return None
 
 
 def _card(request, status=200):
@@ -35,6 +44,7 @@ def toggle_view(request):
         ok, why = ui.can_enable()
         if not ok:
             return JsonResponse({"error": f"Can’t turn on: {why}"}, status=409)
+    occ = _occupancy_now() if want else None  # read before the transaction
     with transaction.atomic():
         cfg = LightsConfig.get()
         if cfg.enabled != want:
@@ -44,8 +54,9 @@ def toggle_view(request):
             # Lights it has on still go off on time.
             engine.cancel_starts("turned_off")
         else:
-            # Back on: tonight's slots whose time is still to come run again.
-            engine.revive_starts()
+            # Back on: tonight's slots whose time is still to come run again, if
+            # the lodge is still away and nothing ended the night while it was off.
+            engine.revive_starts(occupancy=occ)
     return _card(request)
 
 

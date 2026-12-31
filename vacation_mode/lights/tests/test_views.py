@@ -12,7 +12,7 @@ from vacation_mode.models import LightsConfig
 from vacation_mode.models import PlanAction as A
 
 from .. import ui
-from .base import DIMMER, ONOFF, WINTER, LightsCase, local, one_slot
+from .base import DIMMER, ONOFF, RGB, WINTER, LightsCase, local, one_slot
 
 BASE = "/vacation_mode/lights/"
 
@@ -105,6 +105,31 @@ class ToggleTests(ViewCase):
         self.tick(local(WINTER, 20, 0))
         self.assertEqual(self.ha.light_writes("turn_on"), [("turn_on", DIMMER, {"brightness_pct": 50})])
 
+
+    def test_home_seen_while_off_isnt_undone_by_turning_it_back_on(self):
+        self.enable(one_slot(window=("19:00", "19:00")) + one_slot(RGB, window=("20:00", "20:00"), sid="s2", name="B"))
+        self.tick(local(WINTER, 19, 0))
+        self.switch("0", 19, 10)
+        self.ha.occupancy("home")
+        self.tick(local(WINTER, 19, 15))
+        self.ha.occupancy("away")
+        self.tick(local(WINTER, 19, 20))
+        self.switch("1", 19, 25)
+        for mm in range(26, 62, 2):
+            self.tick(local(WINTER, 19, 0) + timedelta(minutes=mm))
+        self.assertEqual(self.ha.light_writes("turn_on", RGB), [])
+        self.assertEqual(self.action("s2", A.ON, RGB).reason, "home")
+
+    def test_lodge_open_when_turned_back_on_brings_nothing_back(self):
+        self.enable(one_slot(window=("19:00", "19:00")) + one_slot(RGB, window=("20:00", "20:00"), sid="s2", name="B"))
+        self.tick(local(WINTER, 19, 0))
+        self.switch("0", 19, 10)
+        self.ha.occupancy("home")  # the worker hasn't seen it yet
+        self.switch("1", 19, 12)
+        self.ha.occupancy("away")
+        for mm in range(13, 62, 2):
+            self.tick(local(WINTER, 19, 0) + timedelta(minutes=mm))
+        self.assertEqual(self.ha.light_writes("turn_on", RGB), [])
 
 class CsrfTests(ViewCase):
     """The switch through CSRF checks, with the token the way the page gives it to
