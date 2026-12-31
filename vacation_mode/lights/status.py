@@ -114,6 +114,10 @@ def _warned(now):
     return night if bad else None
 
 
+# Starts that reached their light (or may have).
+ACTED = (A.ATTEMPTING, A.OWNED, A.DONE, A.RELEASED, A.RELINQUISHED, A.UNCONFIRMED)
+
+
 def _fill(out, night, actions):
     off_of = {a.pair_id: a for a in actions if a.kind == A.OFF and a.pair_id}
 
@@ -150,13 +154,16 @@ def _fill(out, night, actions):
             out["may_be_on"].append({"entity_id": a.entity_id, "slot": a.slot, "why": a.state})
         if a.kind == A.OFF and a.state == A.RETRY and a.reason == "not_allowed":
             out["blocked_offs"].append({"entity_id": a.entity_id, "slot": a.slot})
-    # A light counts as off only if every off it was owed is confirmed: a light
-    # reused by a later slot whose off didn't confirm, or that it still has on, isn't.
-    not_off = ({i["entity_id"] for i in out["may_be_on"]} | {i["entity_id"] for i in out["on_now"]}
-               | {i["entity_id"] for i in out["blocked_offs"]})
-    off_lights = {a.entity_id for a in actions if a.kind == A.OFF and a.state == A.DONE} - not_off
-    offs_done = [a.done_at for a in actions
-                 if a.kind == A.OFF and a.state == A.DONE and a.done_at and a.entity_id in off_lights]
+    # A light counts as off only if the routine's last action on it was an off
+    # that's confirmed: not a light a later slot still has on, let go of (changed
+    # by hand, or the lodge opened) or couldn't confirm.
+    last = {}
+    for a in sorted((a for a in actions if a.kind == A.ON and a.state in ACTED), key=lambda a: (a.due, a.id)):
+        last[a.entity_id] = a
+    last_offs = [off_of.get(on.id) for on in last.values()]
+    last_offs = [off for off in last_offs if off is not None and off.state == A.DONE]
+    off_lights = {off.entity_id for off in last_offs}
+    offs_done = [off.done_at for off in last_offs if off.done_at]
     out.update(evening=night.evening.isoformat(), relinquished=dict(night.relinquished),
                ha_down_since=night.ha_down_since, occupancy=night.occupancy or None,
                occupancy_since=night.occupancy_since, off_cutoff=night.off_cutoff,

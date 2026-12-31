@@ -576,6 +576,11 @@ def _row(s, names, tz, relinq):
                                           "so it’s left as it is tonight."))
             except (KeyError, ValueError, TypeError):
                 flags.append(_note("neu", f"{n} changed outside the routine, so it’s left as it is tonight."))
+        elif tag == "partly" and li["state"] in _NOT_ON and li["reason"] != "group":
+            if li["reason"] == "not_allowed":
+                flags.append(_note("wn", _not_on_text(n, li["reason"]), "Choose lights", HUB_MANAGE, True))
+            else:
+                flags.append(_note("neu", _not_on_text(n, li["reason"])))
         elif li["reason"] == "not_allowed":
             flags.append(_note("wn", f"{n} isn’t allowed any more.", "Choose lights", HUB_MANAGE, True))
         elif li["state"] == A.UNCONFIRMED:
@@ -590,8 +595,6 @@ def _row(s, names, tz, relinq):
             flags.append(_note("wn", f"Couldn’t confirm {n} turned off. Tried until 2:00 AM."))
         elif li["off_state"] == A.RETRY:
             flags.append(_note("neu", f"Trying again to turn off {n}."))
-        elif tag == "partly" and li["state"] in _NOT_ON and li["reason"] not in ("group", "unavailable"):
-            flags.append(_note("neu", _not_on_text(n, li["reason"])))
         elif li["reason"] == "already_on":
             flags.append(_note("neu", f"{n} was already on, so it’s left as it is."))
         elif li["reason"] == "group":

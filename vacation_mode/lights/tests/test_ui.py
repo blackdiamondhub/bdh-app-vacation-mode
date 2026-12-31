@@ -270,26 +270,49 @@ class CleanupStatusTests(UiCase):
         self.assertNotIn(ui.light_names([RGB])[RGB], row["small"])
         self.assertIn("off 7:30 PM", row["small"])
         self.assertEqual([f["text"] for f in row["flags"]],
-                         [f"{ui.light_names([RGB])[RGB]} wasn’t available."])
+                         [f"{ui.light_names([RGB])[RGB]} didn’t turn on."])  # UX 21
 
     def test_every_reason_a_light_didnt_turn_on_has_its_own_words(self):
+        """UX 21: the exact approved wording for each reason, written out here
+        (not taken from the map in ui.py), for every way a light can not turn on."""
         self.mixed()
         rgb = ui.light_names([RGB])[RGB]
         on = self.action("s1", A.ON, RGB)
-        expected = dict(ui._NOT_ON_WORDS, home=None, tz=None, start_unconfirmed=None, something_new=None)
-        for state in ui._NOT_ON:
-            for reason, words in expected.items():
+        approved = {
+            "still_light": f"{rgb} didn’t turn on: it was still light out.",
+            "sun_unknown": f"{rgb} didn’t turn on: it couldn’t tell whether it was dark yet.",
+            "missed": f"{rgb} didn’t turn on: its time passed while the routine couldn’t run.",
+            "grants_unknown": f"{rgb} didn’t turn on: it couldn’t read the lights it may use.",
+            "turned_off": f"{rgb} didn’t turn on: Presence lighting was turned off.",
+            "paused": f"{rgb} didn’t turn on: the lodge’s mode wasn’t known.",
+            "already_on": f"{rgb} didn’t turn on: it was already on, so it was left alone.",
+            "changed": f"{rgb} didn’t turn on: it was changed outside the routine.",
+            "read_denied": f"{rgb} didn’t turn on: the hub wouldn’t let it read this light.",
+            # Every other reason gets the plain sentence...
+            "not_allowed": f"{rgb} didn’t turn on.",
+            "unavailable": f"{rgb} didn’t turn on.",
+            "home": f"{rgb} didn’t turn on.",
+            "preheat": f"{rgb} didn’t turn on.",
+            "tz": f"{rgb} didn’t turn on.",
+            "builtin": f"{rgb} didn’t turn on.",
+            "start_unconfirmed": f"{rgb} didn’t turn on.",
+            "something_new": f"{rgb} didn’t turn on.",
+            "": f"{rgb} didn’t turn on.",
+            # ...except a group, which keeps its own flag.
+            "group": f"{rgb} is a light group, so it’s skipped.",
+        }
+        for state in (A.SKIPPED, A.LEFT_ALONE, A.EXPIRED, A.FAILED, A.CANCELLED):
+            for reason, want in approved.items():
                 with self.subTest(state=state, reason=reason):
                     A.objects.filter(pk=on.pk).update(state=state, reason=reason)
                     row = ui.card(now=at(19, 32))["rows"][0]
                     self.assertEqual(row["tag"], "Partly done")
-                    flags = [f["text"] for f in row["flags"]]
-                    want = f"{rgb} didn’t turn on: {words}" if words else f"{rgb} didn’t turn on."
-                    self.assertEqual(flags, [want])
+                    self.assertEqual([f["text"] for f in row["flags"]], [want])
                     self.assertNotIn("its lights", want)
                     self.assertNotIn("presence lighting", want)
-        self.assertEqual(ui._not_on_text(rgb, "turned_off"),
-                         f"{rgb} didn’t turn on: Presence lighting was turned off.")
+                    if reason == "not_allowed":
+                        # The way to fix it stays next to the sentence.
+                        self.assertEqual(row["flags"][0]["link"], "Choose lights")
 
     def unconfirmed_off(self):
         self.enable(one_slot())
@@ -370,6 +393,32 @@ class CleanupStatusTests(UiCase):
         notes = [n["text"] for n in c["notes"] if n["tone"] == "ok"]
         self.assertEqual(notes, ["The other 1 light it used is off (last at 7:51 PM)."])
         self.assertIn(ui.light_names([DIMMER])[DIMMER], (texts(c)))
+
+    def test_reused_light_let_go_after_an_earlier_confirmed_off_isnt_counted(self):
+        # Cooking turns the kitchen light off (confirmed); Clean-up turns it on
+        # and someone dims it, so it's left as it is (still on). Clean-up's other
+        # light goes off and is confirmed: that one is the only light counted.
+        slots = [
+            {"id": "a", "name": "Cooking", "window": ["19:00", "19:00"], "dur": [30, 30],
+             "lights": [{"entity_id": DIMMER, "pct": 50}]},
+            {"id": "b", "name": "Clean-up", "after": "a", "edge": "end", "gap": [1, 1], "dur": [20, 20],
+             "lights": [{"entity_id": DIMMER, "pct": 70}, {"entity_id": RGB, "pct": 30}]},
+        ]
+        self.enable(slots)
+        self.ticks(at(19), at(19, 32), timedelta(minutes=1))
+        self.assertEqual(self.action("a", A.OFF, DIMMER).state, A.DONE)
+        self.ha.touch(DIMMER, user_id="c" * 32, brightness=40)
+        self.ticks(at(19, 40), at(19, 55), timedelta(minutes=1))
+        self.assertEqual(self.action("b", A.OFF, DIMMER).state, A.RELINQUISHED)
+        self.assertTrue(self.ha.is_on(DIMMER))
+        self.assertEqual(self.action("b", A.OFF, RGB).state, A.DONE)
+        s = status.summary(at(20, 30))
+        self.assertEqual(s["lights_used"], 1)
+        self.assertEqual(s["last_off_at"], self.action("b", A.OFF, RGB).done_at)
+        c = ui.card(now=at(20, 30))
+        notes = [n["text"] for n in c["notes"] if n["tone"] == "ok"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn(" 1 light ", notes[0])
 
     def test_blocked_off_after_two_before_the_next_tick(self):
         self.broker.pick("pick:light.*", DIMMER)
