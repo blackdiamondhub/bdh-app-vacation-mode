@@ -51,7 +51,10 @@ restart picks up where it left off without replaying a start:
   A read that fails fast never turns an overdue retry into a busy loop: it waits
   :data:`RETRY_AFTER` (in the last pass, :data:`FINAL_RETRY`).
 * A light gets at most one write per tick, even when the reply to its off
-  didn't come back.
+  didn't come back. When one slot ends and a later one starts on the same light
+  in the same tick, only the later slot's ON is written (no OFF, no flicker);
+  the earlier slot's off is done as handed over, unless the light was changed
+  by hand, which lets it go as usual.
 * A light shared by two slots: when the later slot reads it off and turns it
   on, the earlier slot's off is done. An off is never sent while a later slot
   has the light.
@@ -92,6 +95,9 @@ CONFIRM_LIMIT_S = 3.0
 FINAL_LEAD = timedelta(seconds=15)
 # In that last stretch, a batch read that failed is tried again this soon.
 FINAL_RETRY = timedelta(seconds=3)
+# ...but never later than this before 02:00, so a failure late in the last pass
+# still leaves one more try when there's time for one.
+FINAL_MARGIN = timedelta(seconds=1)
 DEAD = house.DEAD
 
 A = PlanAction
@@ -103,9 +109,11 @@ elapsed = time.monotonic  # tests replace it to make a write take a while
 # Kept in memory: after a restart the first refused batch finds them again.
 _unreadable = {}
 # Per night, in this process only (a restart costs at most one extra pass):
-# the offs that already had their last pass before 02:00, and when the night's
-# batch read last failed (cleared by the next one that works).
+# the offs whose write was sent in the last pass before 02:00; when each other
+# owed off was last looked at in it without a write (a read or the hub failed);
+# and when the night's batch read last failed (cleared by the next one that works).
 _final_seen = {}
+_final_checked = {}
 _read_failed = {}
 
 
@@ -277,10 +285,12 @@ def tick(now=None):
 def wake_at(now):
     """When the worker must run next, if sooner than its usual half minute.
 
-    * An off still owed that hasn't had its last pass (:data:`FINAL_LEAD` before
-      02:00): at the start of that pass, or right away (``now``) once it has begun,
-      even if this tick crossed into it after skipping that off. After a failed
-      read inside it: :data:`FINAL_RETRY` later, if still before 02:00.
+    * An off still owed whose write hasn't gone out in the last pass
+      (:data:`FINAL_LEAD` before 02:00): at the start of that pass, or right away
+      (``now``) once it has begun, even if this tick crossed into it after
+      skipping that off or holding back its second write. After a read or hub
+      failure inside it: :data:`FINAL_RETRY` later, but no later than
+      :data:`FINAL_MARGIN` before 02:00, so one more try fits if there's time.
     * Before that, its next retry; but one already overdue whose night's read just
       failed waits :data:`RETRY_AFTER` from that failure (never a busy loop), and
       never past the start of the last pass.
@@ -296,9 +306,15 @@ def wake_at(now):
         final = cutoff - FINAL_LEAD
         failed = _read_failed.get(a.night_id)
         if now >= final:
-            when = now if failed is None or failed < final else failed + FINAL_RETRY
-            if when < cutoff:
-                soon.append(when)
+            tried = [x for x in (_final_checked.get(a.night_id, {}).get(a.pk), failed)
+                     if x is not None and x >= final]
+            if not tried:
+                soon.append(now)
+                continue
+            last = max(tried)
+            when = min(last + FINAL_RETRY, cutoff - FINAL_MARGIN)
+            if when > last:  # (else no time left for another try)
+                soon.append(max(when, now))
             continue
         when = max(a.due, a.next_try or a.due)
         if failed is not None and when <= failed:
@@ -330,6 +346,7 @@ class _Tick:
         self.allowed_off = _Lazy(lambda: house.allowed("turn_off"))
         self.sent = []  # offs sent this tick, confirmed once every write is out
         self.written = set()  # lights written this tick (at most one write each)
+        self.handover = set()  # lights a later slot takes over this tick (its ON only)
 
     def final(self):
         """In the last pass before 02:00 (every off still owed is tried)."""
@@ -384,6 +401,7 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
     _read_failed.pop(night.pk, None)
     _see(night, states, now)
     t = _Tick(night, clock_now, tz_ok)
+    t.handover = _handovers(night, now)
     # Offs first, none held back by the tick budget (each is read again right
     # before it), so a slow call never pushes one past 02:00.
     _offs(t, now)
@@ -409,24 +427,37 @@ def _run_night(night, clock_now, tz_ok, over=lambda: False):
     _confirm_offs(night, t.sent)
     # Offs whose retry came due while this tick was busy go now, not a tick later.
     first = [a.pk for a in t.sent]
-    t.sent = []
+    t.sent, t.handover = [], set()
     _offs(t, clock_now(), skip=set(first))
     _confirm_offs(night, t.sent)
     _finish_if_done(night, clock_now())
     return night.occupancy
 
 
+def _handovers(night, now):
+    """Lights with a slot ending and a later slot starting in this tick. Each
+    light gets one write a tick, so its end state is written: the later slot's
+    ON, no OFF (no flicker). The OFF is held back for the start; if the start
+    doesn't take it over, the OFF goes in the tick's second sweep."""
+    offs = night.actions.filter(kind=A.OFF, state__in=A.PENDING, due__lte=now, tries=0,
+                                pair__state=A.OWNED).select_related("pair")
+    starts = night.actions.filter(kind=A.ON, state__in=A.PENDING, due__lte=now)
+    return {off.entity_id for off in offs
+            if any(s.entity_id == off.entity_id and s.due > off.pair.due for s in starts)}
+
+
 def _one(t, a):
     a.refresh_from_db()
     if a.state not in A.PENDING:
         return
+    final = False
     if a.kind == A.OFF:
         final = t.final()
-        if final:
-            # Its last pass before 02:00 (whatever comes of it).
-            _final_seen.setdefault(t.night.pk, set()).add(a.pk)
         if a.next_try is not None and a.next_try > t.now() and not final:
             return  # (in the last pass every off still owed is tried)
+        if a.entity_id in t.handover:
+            return  # a later slot's start on this light goes instead (one write)
+    held = a.entity_id in t.written
     try:
         (_stop if a.kind == A.OFF else _start)(t, a)
     except Exception:  # noqa: BLE001 - settle it now, not at the next restart
@@ -434,6 +465,14 @@ def _one(t, a):
         a.refresh_from_db()
         if a.state == A.ATTEMPTING:
             _settle(a, "interrupted")
+    if final:
+        # Its last pass counts once its write went out in it. Held back by the
+        # one-write rule: it's still owed (the next tick, right away). Looked at
+        # but couldn't be sent (a read or the hub failed): tried again shortly.
+        if a.entity_id in t.written and not held:
+            _final_seen.setdefault(t.night.pk, set()).add(a.pk)
+        elif not held:
+            _final_checked.setdefault(t.night.pk, {})[a.pk] = t.now()
 
 
 def _offs(t, now, skip=()):
@@ -568,6 +607,7 @@ def _finish_if_done(night, now):
         night.save(update_fields=["finished"])
         _unreadable.pop(night.pk, None)
         _final_seen.pop(night.pk, None)
+        _final_checked.pop(night.pk, None)
         _read_failed.pop(night.pk, None)
 
 
@@ -674,16 +714,32 @@ def _start(t, a):
         return no(A.FAILED, "unavailable")
     if house.is_group(st):
         return no(A.FAILED, "group")
-    if st.get("state") != "off":
+    prev = _taking_over(night, a)
+    if prev is not None:
+        # An earlier slot still has this light and its off hasn't gone out: one
+        # write, this slot's ON, unless someone changed the light meanwhile.
+        p_on, p_off = prev
+        if st.get("state") == "off" or house.changed(p_on.fingerprint, st):
+            _relinquish(night, p_on, p_off, t.now())
+            return no(A.LEFT_ALONE, "changed")
+    elif st.get("state") != "off":
         return no(A.LEFT_ALONE, "already_on")
-    _handed_over(night, a)
+    else:
+        _handed_over(night, a)
     now = t.now()
     if now >= _start_by(night, a, off):
         return no(A.EXPIRED, "missed")
+    if a.entity_id in t.written:
+        return None  # one write per light per tick: the next tick reads it again
+    if prev is not None:
+        # Handed over before the write, so the earlier slot never turns it off.
+        _end(prev[0], A.DONE, "")
+        _end(prev[1], A.DONE, "handed_over", now)
     dim = house.dimmable(st)
     data = {"brightness_pct": a.pct} if (a.pct and dim) else None
     a.state, a.attempted_at, a.tries = A.ATTEMPTING, now, a.tries + 1
     a.save(update_fields=["state", "attempted_at", "tries"])
+    t.written.add(a.entity_id)
     outcome, err = house.call("turn_on", a.entity_id, data)
     if outcome == "denied":
         a.last_error = (err or "")[:200]
@@ -700,6 +756,13 @@ def _start(t, a):
     a.state, a.reason, a.done_at = A.OWNED, "", t.now()
     a.save(update_fields=["fingerprint", "state", "reason", "done_at"])
     return None
+
+
+def _taking_over(night, a):
+    """An earlier slot's owned light whose off hasn't gone out: (its ON, its OFF)."""
+    off = night.actions.filter(kind=A.OFF, state__in=A.PENDING, entity_id=a.entity_id, tries=0,
+                               pair__state=A.OWNED, pair__due__lt=a.due).select_related("pair").first()
+    return (off.pair, off) if off is not None else None
 
 
 def _handed_over(night, a):

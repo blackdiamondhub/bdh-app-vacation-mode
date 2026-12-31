@@ -225,6 +225,7 @@ class LightsSetup:
         self._patch("vacation_mode.lights.house.sleep", lambda s: None)
         self._patch("vacation_mode.lights.engine._unreadable", {})
         self._patch("vacation_mode.lights.engine._final_seen", {})
+        self._patch("vacation_mode.lights.engine._final_checked", {})
         self._patch("vacation_mode.lights.engine._read_failed", {})
         # Time inside a tick: tests move it on (a slow write) with self.slow(seconds).
         self.elapsed = 0.0

@@ -801,15 +801,16 @@ class RestartTests(LightsCase):
         # Neither went off (Home Assistant ignores both): both are unconfirmed at 02:00.
         self.assertEqual(self.actions(kind=A.OFF, state=A.UNCONFIRMED, reason="deadline").count(), 2)
 
-    def test_shared_light_due_off_and_on_in_one_tick_turns_off_first(self):
+    def test_shared_light_due_off_and_on_in_one_tick_is_one_write(self):
         # A's OFF (19:30) and B's ON (19:31) for the same light fall due in one
-        # late tick: the OFF goes first, so B's ON reads the light after it.
+        # late tick: the light's end state is written once, B's ON (no OFF first).
         self.enable(two_slots(gap=(1, 1)))
         self.tick(at(19, 0))
         self.tick(at(19, 31, 30))
-        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)],
-                         ["turn_on", "turn_off", "turn_on"])
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)], ["turn_on", "turn_on"])
         self.assertEqual(self.action("b", A.ON, DIMMER).state, A.OWNED)
+        off = self.action("a", A.OFF, DIMMER)
+        self.assertEqual((off.state, off.reason, off.tries), (A.DONE, "handed_over", 0))
 
     def shared_light_handover(self, light, pcts):
         slots = two_slots(light, light)
@@ -817,20 +818,42 @@ class RestartTests(LightsCase):
             slot["lights"][0]["pct"] = pct
         self.enable(slots)
         self.tick(at(19, 0))
+        before = len(self.ha.light_writes(entity_id=light))
         self.tick(at(19, 31, 30))  # A's off and B's start in one late tick
+        # One write for the tick: B's ON. No OFF in between (no flicker).
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=light)][before:], ["turn_on"])
         a_on, a_off = self.action("a", A.ON, light), self.action("a", A.OFF, light)
-        self.assertEqual((a_on.state, a_off.state), (A.DONE, A.DONE))  # settled
+        self.assertEqual((a_on.state, a_off.state), (A.DONE, A.DONE))  # handed over
+        self.assertEqual(self.action("b", A.ON, light).state, A.OWNED)
         self.ticks(at(19, 32), at(19, 50, 30))
         self.assertTrue(self.ha.is_on(light), "B's light was turned off before B's end")
-        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=light)],
-                         ["turn_on", "turn_off", "turn_on"])
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=light)], ["turn_on", "turn_on"])
         self.ticks(at(19, 51), at(19, 53))
         self.assertFalse(self.ha.is_on(light))
         self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=light)],
-                         ["turn_on", "turn_off", "turn_on", "turn_off"])
+                         ["turn_on", "turn_on", "turn_off"])
         self.assertEqual(self.action("b", A.OFF, light).state, A.DONE)
         self.assertEqual(self.action("b", A.OFF, light).attempted_at, at(19, 51))
         self.assertEqual(self.actions(state=A.RELINQUISHED).count(), 0)
+
+    def test_shared_light_still_goes_off_when_the_next_start_doesnt_run(self):
+        self.enable(two_slots(DIMMER, DIMMER))
+        self.tick(at(19, 0))
+        self.ha.sun("above_horizon")  # B's start is skipped in the late tick
+        self.tick(at(19, 31, 30))
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)], ["turn_on", "turn_off"])
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.assertEqual(self.action("b", A.ON, DIMMER).state, A.SKIPPED)
+        self.assertEqual(self.action("a", A.OFF, DIMMER).state, A.DONE)
+
+    def test_shared_light_changed_by_hand_isnt_taken_over(self):
+        self.enable(two_slots(DIMMER, DIMMER))
+        self.tick(at(19, 0))
+        self.ha.touch(DIMMER, brightness=200)
+        self.tick(at(19, 31, 30))
+        self.assertEqual([w[0] for w in self.ha.light_writes(entity_id=DIMMER)], ["turn_on"])
+        self.assertEqual(self.action("a", A.ON, DIMMER).state, A.RELINQUISHED)
+        self.assertEqual(self.action("b", A.ON, DIMMER).state, A.LEFT_ALONE)
 
     def test_shared_light_same_brightness_stays_with_the_next_slot(self):
         self.shared_light_handover(DIMMER, (50, 50))
@@ -1435,6 +1458,53 @@ class FinalPassCrossingTests(LightsCase):
         self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
         self.assertEqual(len(self.ha.light_writes("turn_off", RGB)), 1)
         self.assertFalse(self.ha.is_on(RGB))
+
+    def test_a_held_back_second_write_leaves_the_last_pass_owed(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        # The off goes at 1:59:43 (before the last pass); its reply is lost at
+        # 1:59:46 and HA still shows the light on.
+        self.ha.ignore.add(DIMMER)
+        self.ha.lose_reply.add(DIMMER)
+        self.slow(3)
+        out, end = self.timed_tick(at(1, 59, 43, next_day=True))
+        self.assertGreaterEqual(end, at(1, 59, 45, next_day=True))
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)  # not twice in the tick
+        self.assertEqual(worker.next_wait(out, now=end), 0)  # its last pass is still owed
+        self.ha.ignore.clear()
+        self.ha.lose_reply.clear()
+        self.ha.after_write.clear()
+        out, end = self.timed_tick(end)
+        self.assertLess(end, at(2, 0, next_day=True))
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 2)  # one per tick
+        self.assertFalse(self.ha.is_on(DIMMER))
+
+    def test_a_late_read_failure_still_leaves_one_try_before_two(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        hang = []
+
+        def hanging_then_down(ids):
+            if not hang:
+                hang.append(1)
+                self.elapsed += 18  # 01:59:40 -> 01:59:58, then fails
+                self.ha.down = True
+        self.ha.before_read.append(hanging_then_down)
+        out, end = self.timed_tick(at(1, 59, 40, next_day=True))
+        self.assertEqual(out["occupancy"], "ha_down")
+        self.assertEqual(out["wake_at"], at(1, 59, 59, next_day=True))  # not 02:00:01 (dropped)
+        self.ha.down = False
+        self.tick(out["wake_at"])
+        self.assertEqual(len(self.ha.light_writes("turn_off", DIMMER)), 1)
+        self.assertFalse(self.ha.is_on(DIMMER))
+
+    def test_failures_in_the_last_pass_back_off_and_stop_at_two(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.ha.down = True
+        waits = self.run_worker(at(1, 59, 45, next_day=True), at(2, 0, next_day=True))
+        self.assertTrue(all(w >= 1 for _, w in waits), waits)
+        self.assertLessEqual(len(waits), 7)
 
     def test_fast_read_failures_back_off(self):
         self.both_on()
