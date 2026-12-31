@@ -163,6 +163,10 @@ def tick(now=None):
         log.warning("presence lighting: %d write(s) were interrupted", n)
     cfg = LightsConfig.get()
     out = {"tz": None, "occupancy": None, "night": None}
+    if not cfg.enabled and not NightPlan.objects.filter(finished=False).exists():
+        # Off with nothing left to clean up: no hub or Home Assistant calls at all,
+        # so an idle app stays idle (its trust window can lapse).
+        return out
     try:
         tz = clock.zone()
     except clock.TzError as exc:

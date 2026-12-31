@@ -47,6 +47,30 @@ class BasicTests(LightsCase):
         # Writes go through the scoped path the hub's Block gate knows.
         self.assertTrue(all(p.get("path") == house.PATH for p in self.broker.ops("ha.call_service")))
 
+    def test_off_and_idle_makes_no_calls(self):
+        """Off with nothing to clean up: no hub or Home Assistant traffic at all, so
+        the idle app's trust window can lapse (the stack test checks the same)."""
+        self.broker.calls.clear()
+        with mock.patch("vacation_mode.lights.clock.zone", side_effect=AssertionError("zone read")):
+            for hh in (12, 19, 23):
+                self.tick(at(hh, 0))
+        self.assertEqual(self.broker.calls, [])
+        self.assertFalse(NightPlan.objects.exists())
+
+    def test_turned_off_still_cleans_up_tonight(self):
+        self.enable(one_slot())
+        self.tick(at(19, 0))
+        self.assertTrue(self.ha.is_on(DIMMER))
+        LightsConfig.objects.update(enabled=False)
+        engine.cancel_starts("turned_off")
+        self.tick(at(19, 30))
+        self.assertFalse(self.ha.is_on(DIMMER))
+        self.tick(at(1, 0, next_day=True))
+        self.assertTrue(NightPlan.objects.get().finished)
+        self.broker.calls.clear()
+        self.tick(at(1, 5, next_day=True))
+        self.assertEqual(self.broker.calls, [])
+
     def test_night_finishes_after_one_am(self):
         self.enable(one_slot())
         self.ticks(at(19, 0), at(19, 31), timedelta(minutes=1))
