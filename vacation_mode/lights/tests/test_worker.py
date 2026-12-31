@@ -113,3 +113,29 @@ class FinalOnceTests(SimpleTestCase):
             worker.start()
             for k, ev in ran.items():
                 self.assertTrue(ev.wait(5), k)
+
+    def test_rounds_wait_quietly_for_the_tables_then_go_at_once(self):
+        # A first start: the runtime migrates after the apps load. The rounds'
+        # thread looks for the tables (no query of them, nothing logged) and
+        # runs its first round as soon as they're there.
+        from vacation_mode.models import NightPlan
+        seen = []
+        tables = iter([[], ["django_migrations"], [NightPlan._meta.db_table]])
+
+        def table_names():
+            seen.append("look")
+            return next(tables)
+
+        def final_once():
+            seen.append("round")
+            worker._stop.set()
+            return 0
+        worker._stop.clear()
+        self.addCleanup(worker._stop.clear)
+        with mock.patch("django.db.connection.introspection.table_names", table_names), \
+                mock.patch("django.db.close_old_connections"), \
+                mock.patch.object(worker, "ROUND_RETRY_S", 0.01), \
+                mock.patch.object(worker, "final_once", final_once), \
+                self.assertNoLogs("vacation_mode.lights.worker"):
+            worker._final_loop()
+        self.assertEqual(seen, ["look", "look", "look", "round"])

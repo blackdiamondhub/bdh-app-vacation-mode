@@ -112,8 +112,25 @@ def final_once(now=None):
         close_old_connections()
 
 
+def _tables_ready():
+    """The app's tables are there (the runtime migrates after the apps load)."""
+    from django.db import close_old_connections, connection
+
+    from ..models import NightPlan
+
+    try:
+        return NightPlan._meta.db_table in connection.introspection.table_names()
+    except Exception:  # noqa: BLE001 - the database isn't up yet: look again
+        return False
+    finally:
+        close_old_connections()
+
+
 def _final_loop():
-    # No delay at startup: a restart in the last minute sends its round at once.
+    # No fixed delay at startup: a restart in the last minute sends its round
+    # as soon as the tables are there (at once, on any start but the first).
+    while not _stop.is_set() and not _tables_ready():
+        _stop.wait(ROUND_RETRY_S)
     while not _stop.is_set():
         _stop.wait(final_once())
 
