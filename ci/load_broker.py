@@ -4,7 +4,9 @@ Runs in a sidecar from the app's own image. It is the SDK's FakeBroker with the
 app's real manifest enforced (scoped ha.call, legacy grants refused), a Home
 Assistant built from the states recorded at Sun Peaks, and a stand-in for the
 bdl_modes AppDaemon status endpoint at /modes. Light writes change the light
-the way Home Assistant reports it, so the app's read-back confirms them.
+the way Home Assistant reports it, so the app's read-back confirms them. The
+mode steps' writes (switches, input booleans, numbers, climate) change their
+entities too, so a mode run started during the check verifies its steps.
 
     python load_broker.py <port> <fixtures dir> <time zone> <extra light>...
 """
@@ -74,14 +76,37 @@ def main():
         with lock:
             return {e: copy.deepcopy(states[e]) for e in p.get("entity_ids") or () if e in states}
 
+    def read_one(p):
+        with lock:
+            return copy.deepcopy(states.get(p.get("entity_id")))
+
+    def step_write(domain, svc, t, data):
+        """A mode step's write, applied the way Home Assistant reports it."""
+        s = states.setdefault(t, {"entity_id": t, "state": "off", "attributes": {},
+                                  "last_changed": now(), "last_updated": now()})
+        if svc in ("turn_on", "turn_off"):
+            s["state"] = "on" if svc == "turn_on" else "off"
+        elif domain == "number" and svc == "set_value":
+            s["state"] = str(data.get("value"))
+        elif domain == "climate" and svc == "set_temperature":
+            s["attributes"]["temperature"] = data.get("temperature")
+        elif domain == "climate" and svc == "set_preset_mode":
+            s["attributes"]["preset_mode"] = data.get("preset_mode")
+        elif domain == "climate" and svc == "set_hvac_mode":
+            s["state"] = data.get("hvac_mode")
+        s["last_updated"] = now()
+
     def call(p):
         svc, data = p.get("service"), p.get("extra_data") or {}
-        eid = p.get("entity_id")
+        eid, domain = p.get("entity_id"), p.get("domain")
         with lock:
             for t in eid if isinstance(eid, list) else [eid]:
-                writes.append((svc, t))
+                writes.append((svc, t, domain))
+                if domain != "light":
+                    step_write(domain, svc, t, data)
+                    continue
                 s = states.get(t)
-                if p.get("domain") != "light" or s is None:
+                if s is None:
                     continue
                 attrs = s["attributes"]
                 modes = attrs.get("supported_color_modes") or []
@@ -98,6 +123,7 @@ def main():
         return [True, None]
 
     broker.on("ha.get_entity_states", read)
+    broker.on("ha.get_entity_state", read_one)
     broker.on("ha.call_service", call)
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -125,6 +151,8 @@ def main():
                 if self.headers.get("X-API-Key") != "load-check":
                     return self._send(401, {"error": "bad key"})
                 cmd = (json.loads(raw or b"{}") or {}).get("cmd")
+                with lock:
+                    writes.append((cmd, "", "modes"))  # the mode service's commands, for the summary
                 return self._send(200, MODES_STATUS if cmd == "status" else {"groups": []})
             path = self.path
             if path.startswith("/_broker"):

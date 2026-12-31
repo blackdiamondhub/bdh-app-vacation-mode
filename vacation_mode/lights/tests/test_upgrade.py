@@ -8,13 +8,17 @@ hub's own ``/_broker/rpc/ha.call_service`` with the app's token, against the
 hub tests' fake Home Assistant. Skipped where the hub isn't installed (the app's
 own runtime tests).
 """
+import importlib.util
 import json
 from unittest import skipUnless
 
 from django.test import SimpleTestCase
 from django.urls import reverse
 
-try:
+# The app's own runtime has no hub: skip there. Where the hub is installed, a
+# helper that moved or was renamed must fail loudly, not skip the test.
+HUB = bool(importlib.util.find_spec("broker") and importlib.util.find_spec("hub_settings"))
+if HUB:
     from broker import ha_policy, services
     from broker.ratelimit import limiter
     from broker.tokens import token_for
@@ -22,9 +26,7 @@ try:
     from hub_settings import ha_access
     from hub_settings.test_ha_access_ui import HaScreens
     from hub_settings.test_ha_save_paths import browser_post
-    HUB = True
-except ImportError:  # the app's own runtime: no hub here
-    HUB = False
+else:
     HaScreens = SimpleTestCase
 
 from vacation_mode.executor import _get_entity_ids_for_action
@@ -71,7 +73,9 @@ class UpgradeThroughTheHubTests(HaScreens):
             self.ha.add(eid, supported_color_modes=["brightness"])
             self.names.things[eid] = {"id": eid, "name": room + " light", "room": room, "device_id": "",
                                       "device_class": "", "domain": "light", "found": True}
-        self.ha.add(GROUP, entity_id=list(LIGHTS))
+        self.ha.add(UNPICKED, supported_color_modes=["brightness"])
+        # A Home Assistant light group whose members include a light that isn't picked.
+        self.ha.add(GROUP, platform="group", entity_id=list(LIGHTS) + [UNPICKED])
         ha_access.forget_names()
 
     # --- helpers ----------------------------------------------------------------
@@ -102,7 +106,35 @@ class UpgradeThroughTheHubTests(HaScreens):
         self.assertIn("hst-choose-save", page)
         return self.client.post(url, {"pick": list(picks)}, follow=True)
 
+    def light_posts(self):
+        return [p for p in self.ha.posted if p[0] == "light"] + [p for p in self.ha.legacy if p[0] == "light"]
+
+    def upgraded_and_saved(self):
+        self.publish(v("2.0.2", *OLD))
+        services.install("hello")
+        self.publish(v("2.1.0b1", *NEW), v("2.0.2", *OLD))
+        services.update_to("hello", approve=True)
+        self.save_manage()
+
     # --- the path ---------------------------------------------------------------
+    def test_a_picked_group_with_an_unpicked_member_is_refused(self):
+        """Picking the group (or trying to) never lets a write reach a light that
+        isn't picked: the group and any batch with it are refused before HA."""
+        self.upgraded_and_saved()
+        self.choose([GROUP, "light.kitchen_main_lights"])
+        picked = set(ha_policy.picks(self.record()).get(("ha", "pick:light.*")) or ())
+        self.assertIn("light.kitchen_main_lights", picked)
+        self.ha.posted.clear()
+        self.ha.legacy.clear()
+        for svc in ("turn_on", "turn_off"):
+            self.assertFalse(self.light_ok(svc, GROUP), svc)
+            self.assertFalse(self.light_ok(svc, [GROUP, "light.kitchen_main_lights"]), svc)
+            self.assertFalse(self.light_ok(svc, UNPICKED), svc)
+        self.assertEqual(self.light_posts(), [])
+        self.assertTrue(self.light_ok("turn_on", "light.kitchen_main_lights"))
+        self.assertEqual(len(self.light_posts()), 1)
+        self.assertEqual(self.refused_steps(), [])
+
     def test_upgrade_save_then_pick(self):
         self.assertTrue(step_calls())
         self.publish(v("2.0.2", *OLD))
