@@ -223,6 +223,7 @@ class LightsSetup:
         for eid in DEFAULT_LIGHTS:
             self.ha.light(eid)
         self._patch("vacation_mode.lights.house.sleep", lambda s: None)
+        self._patch("vacation_mode.lights.engine._unreadable", {})
         # Time inside a tick: tests move it on (a slow write) with self.slow(seconds).
         self.elapsed = 0.0
         self._patch("vacation_mode.lights.engine.elapsed", lambda: self.elapsed)
