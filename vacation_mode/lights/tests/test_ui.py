@@ -272,6 +272,25 @@ class CleanupStatusTests(UiCase):
         self.assertEqual([f["text"] for f in row["flags"]],
                          [f"{ui.light_names([RGB])[RGB]} wasn’t available."])
 
+    def test_every_reason_a_light_didnt_turn_on_has_its_own_words(self):
+        self.mixed()
+        rgb = ui.light_names([RGB])[RGB]
+        on = self.action("s1", A.ON, RGB)
+        expected = dict(ui._NOT_ON_WORDS, home=None, tz=None, start_unconfirmed=None, something_new=None)
+        for state in ui._NOT_ON:
+            for reason, words in expected.items():
+                with self.subTest(state=state, reason=reason):
+                    A.objects.filter(pk=on.pk).update(state=state, reason=reason)
+                    row = ui.card(now=at(19, 32))["rows"][0]
+                    self.assertEqual(row["tag"], "Partly done")
+                    flags = [f["text"] for f in row["flags"]]
+                    want = f"{rgb} didn’t turn on: {words}" if words else f"{rgb} didn’t turn on."
+                    self.assertEqual(flags, [want])
+                    self.assertNotIn("its lights", want)
+                    self.assertNotIn("presence lighting", want)
+        self.assertEqual(ui._not_on_text(rgb, "turned_off"),
+                         f"{rgb} didn’t turn on: Presence lighting was turned off.")
+
     def unconfirmed_off(self):
         self.enable(one_slot())
         self.tick(at(19))

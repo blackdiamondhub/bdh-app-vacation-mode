@@ -539,8 +539,27 @@ _SKIP_WORDS = {
     "start_unconfirmed": "No reply when turning on",
     "read_denied": "The hub wouldn’t let it read its lights",
 }
+# Why one light in a partly done slot didn't turn on, after "<light> didn’t turn on: ".
+# Its own wording (one light, not "its lights"); never derived from _SKIP_WORDS.
+_NOT_ON_WORDS = {
+    "still_light": "it was still light out.",
+    "sun_unknown": "it couldn’t tell whether it was dark yet.",
+    "missed": "its time passed while the routine couldn’t run.",
+    "grants_unknown": "it couldn’t read the lights it may use.",
+    "turned_off": "Presence lighting was turned off.",
+    "paused": "the lodge’s mode wasn’t known.",
+    "already_on": "it was already on, so it was left alone.",
+    "changed": "it was changed outside the routine.",
+    "read_denied": "the hub wouldn’t let it read this light.",
+}
 # Lights in a partly done slot that never turned on.
 _NOT_ON = (A.SKIPPED, A.LEFT_ALONE, A.EXPIRED, A.FAILED, A.CANCELLED)
+
+
+def _not_on_text(name, reason):
+    """The flag for one light in a partly done slot that didn't turn on."""
+    why = _NOT_ON_WORDS.get(reason)
+    return f"{name} didn’t turn on: {why}" if why else f"{name} didn’t turn on."
 
 
 def _row(s, names, tz, relinq):
@@ -571,15 +590,14 @@ def _row(s, names, tz, relinq):
             flags.append(_note("wn", f"Couldn’t confirm {n} turned off. Tried until 2:00 AM."))
         elif li["off_state"] == A.RETRY:
             flags.append(_note("neu", f"Trying again to turn off {n}."))
+        elif tag == "partly" and li["state"] in _NOT_ON and li["reason"] not in ("group", "unavailable"):
+            flags.append(_note("neu", _not_on_text(n, li["reason"])))
         elif li["reason"] == "already_on":
             flags.append(_note("neu", f"{n} was already on, so it’s left as it is."))
         elif li["reason"] == "group":
             flags.append(_note("wn", f"{n} is a light group, so it’s skipped."))
         elif li["reason"] == "unavailable" and tag != "wont_run":
             flags.append(_note("neu", f"{n} wasn’t available."))
-        elif tag == "partly" and li["state"] in _NOT_ON:
-            why = _SKIP_WORDS.get(li["reason"])
-            flags.append(_note("neu", f"{n} didn’t turn on" + (f": {why[0].lower()}{why[1:]}." if why else ".")))
     if tag in ("skipped", "wont_run"):
         reasons = [li["reason"] for li in s["lights"] if li["reason"]]
         small = _SKIP_WORDS.get(reasons[0], "It won’t run tonight") if reasons else "It won’t run tonight"
