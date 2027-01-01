@@ -6,6 +6,29 @@ on:
     branches: [main]
 
 jobs:
+  catalog-readable:
+    # The catalog reads the PluginSpec from the wheel with ast, never importing
+    # it (bdh-app-catalog scripts/bdhcatalog.py read_wheel), and rejects a
+    # release whose manifest fields aren't literals. Read the built wheel with
+    # the live catalog's own code (main, so a new catalog rule shows up here),
+    # so that fails here, not after the release. Only a rejection fails the
+    # job; a reader that can't be fetched, imported or run only warns
+    # (ci/catalog_read.py).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        continue-on-error: true  # no catalog: catalog_read.py warns
+        with:
+          repository: blackdiamondhub/bdh-app-catalog
+          path: .catalog
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel
+        run: pip wheel --no-deps -w "$RUNNER_TEMP/dist" .
+      - name: Read it as the catalog does
+        run: python ci/catalog_read.py .catalog/scripts "$RUNNER_TEMP"/dist/*.whl
   hub:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
     with:

@@ -1854,3 +1854,70 @@ class BrokerTests(TestCase):
         from . import config
         self.broker.secrets[("vacation_mode", "modes_api_key")] = "from-vault"
         self.assertEqual(config.modes_api_key(), "from-vault")
+
+
+class CatalogReadableTests(unittest.TestCase):
+    """The catalog reads the PluginSpec from the wheel with ``ast`` and never
+    imports it (bdh-app-catalog scripts/bdhcatalog.py, ``read_wheel``): every
+    field it reads that way must be a literal, or one of the SDK constants it
+    knows by name. Anything else (a ``*NAME`` splat, a variable, a call) makes
+    the catalog reject the release ("PluginSpec <field> is not a literal")."""
+
+    # The SDK constant names bdhcatalog.read_wheel resolves, per field.
+    KNOWN = {
+        "network": {"NETWORK_NONE", "NETWORK_OUTBOUND", "NETWORK_LAN"},
+        "lifecycle": {"LIFECYCLE_ALWAYS", "LIFECYCLE_ON_DEMAND"},
+        "memory_mb": {"DEFAULT_MEMORY_MB"},
+        "api_version": {"API_VERSION"},
+        "provides": {"STATS", "BACKGROUNDS", "SAVER", "SEASON"},
+    }
+    # bdhcatalog.MANIFEST_FIELDS, plus id and api_version (read on their own).
+    FIELDS = ("id", "permissions", "network", "lifecycle", "memory_mb", "companions", "api_version")
+
+    def spec_call(self):
+        import ast
+        from pathlib import Path
+        from . import plugin
+        src = Path(plugin.__file__).read_text(encoding="utf-8")
+        for node in ast.parse(src).body:
+            if (isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "spec" for t in node.targets)
+                    and isinstance(node.value, ast.Call) and getattr(node.value.func, "id", None) == "PluginSpec"):
+                return node.value
+        self.fail("no module-level `spec = PluginSpec(...)` in plugin.py")
+
+    def literal(self, node, field):
+        import ast
+        name = getattr(node, "id", None) or getattr(node, "attr", None)
+        if name in self.KNOWN.get(field, ()):
+            return name
+        try:
+            return ast.literal_eval(node)
+        except ValueError:
+            self.fail(f"PluginSpec {field} isn't a literal the catalog can read: {ast.unparse(node)[:120]}")
+
+    def test_every_field_the_catalog_reads_is_a_literal(self):
+        import ast
+        kw = {k.arg: k.value for k in self.spec_call().keywords if k.arg}
+        self.assertIsInstance(self.literal(kw["id"], "id"), str)
+        for field in self.FIELDS:
+            if field in kw:
+                self.literal(kw[field], field)
+        if "provides" in kw:
+            self.assertIsInstance(kw["provides"], ast.Dict, "PluginSpec provides must be a dict literal")
+            for key in kw["provides"].keys:
+                self.literal(key, "provides")
+        tiles = kw.get("tiles")
+        if tiles is not None:
+            self.assertIsInstance(tiles, (ast.Tuple, ast.List), "PluginSpec tiles must be a tuple or list")
+            first = tiles.elts[0]
+            tkw = {k.arg: k.value for k in first.keywords if k.arg}
+            self.literal(tkw["title"] if "title" in tkw else first.args[0], "tile title")
+            if "icon" in tkw:
+                self.literal(tkw["icon"], "tile icon")
+
+    def test_the_static_permissions_are_the_ones_the_app_runs_with(self):
+        # What the catalog reads from the source is what the SDK builds.
+        from .plugin import spec
+        kw = {k.arg: k.value for k in self.spec_call().keywords if k.arg}
+        perms = self.literal(kw["permissions"], "permissions")
+        self.assertEqual(sorted(set(perms)), sorted(set(spec.permissions)))

@@ -13,7 +13,7 @@ Since 2.0.0 the app runs in its own container and talks to Home Assistant throug
 broker (`bdh_sdk.ha`), not with the hub's HA token.
 
 - Writes are exact grants: each `ha.call:<service>@<entity>` pair the fixed mode steps in
-  `steps.py` make, for both seasons (`FIXED_CALLS` in `plugin.py`; `tests.ManifestTests`
+  `steps.py` make, for both seasons (listed in `plugin.py`; `tests.ManifestTests`
   checks they match). Presence lighting adds `ha.call:light.turn_on@pick:light.*` and
   `ha.call:light.turn_off@pick:light.*`: the admin picks the lights on the hub's Manage page.
   Reads: `input_boolean.home_away_mode_enabled` (the away flag),
