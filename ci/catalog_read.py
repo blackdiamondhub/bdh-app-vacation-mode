@@ -15,8 +15,8 @@ import traceback
 from pathlib import Path
 
 
-def warn(msg):
-    print(f"::warning title=catalog reader didn't run::{msg}")
+def warn(msg, title="catalog reader didn't run"):
+    print(f"::warning title={title}::{msg}")
     return 0
 
 
@@ -38,9 +38,28 @@ def main(scripts, wheel):
     except Exception as exc:  # noqa: BLE001 - a crash in the reader's own code
         traceback.print_exc()
         return warn(f"the catalog reader crashed: {type(exc).__name__}: {exc}")
-    print(json.dumps({k: info.get(k) for k in ("id", "version", "hub_api", "manifest")}, indent=1))
+    # read_wheel returned: the catalog accepts the wheel. The summary is
+    # best-effort; a result shape we don't expect only warns.
+    try:
+        print(json.dumps({k: info[k] for k in ("id", "version", "hub_api", "manifest")}, indent=1))
+    except Exception as exc:  # noqa: BLE001 - the reader's result, not the wheel
+        print(f"accepted; result: {safe_repr(info)}")
+        return warn(f"the catalog accepted the wheel but its result couldn't be summarised: "
+                    f"{type(exc).__name__}: {exc}", title="catalog accepted the wheel")
     return 0
 
 
+def safe_repr(value):
+    try:
+        return repr(value)[:2000]
+    except Exception:  # noqa: BLE001
+        return f"<unprintable {type(value).__name__}>"
+
+
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:3]))
+    try:
+        code = main(*sys.argv[1:3])
+    except Exception as exc:  # noqa: BLE001 - only a WheelError may fail the job
+        traceback.print_exc()
+        code = warn(f"catalog_read.py failed: {type(exc).__name__}: {exc}")
+    sys.exit(code)
