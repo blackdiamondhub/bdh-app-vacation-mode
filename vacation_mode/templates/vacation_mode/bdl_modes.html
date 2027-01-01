@@ -3,7 +3,9 @@
 {% block title %}Vacation Mode{% endblock %}
 
 {% block content %}
+{% load static %}
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+<link rel="stylesheet" href="{% static 'vacation_mode/livedin.css' %}">
 
 <style>
     body {
@@ -42,6 +44,7 @@
 
     .grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 20px; margin-top: 16px; align-items: start; }
     .col { display: grid; gap: 20px; }
+    #li-slot:empty { display: none; }
     .card { background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 20px 24px; color: var(--fg); }
     .card h3 { margin: 0; font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 12px; }
     .card h3 .ic { width: 40px; height: 40px; border-radius: 13px; display: grid; place-items: center; font-size: 17px;
@@ -165,7 +168,19 @@
     <h1 class="visually-hidden">Vacation Mode</h1>
     <div id="error" class="bm-error" {% if not error %}style="display:none"{% endif %}>{{ error|default:"" }}</div>
     <div id="main"></div>
+    {% if li %}
+    {# Presence lighting: drawn here once, moved into #li-slot after every render, refreshed on its own. #}
+    <div id="li-park" hidden>
+        {% include "vacation_mode/_lights_icons.html" %}
+        <section class="card li-card" id="livedin" aria-label="Presence lighting"
+                 data-url="{% url 'vacation_mode_lights_card' %}" data-toggle="{% url 'vacation_mode_lights_toggle' %}"
+                 data-csrf="{{ csrf_token }}">
+            {% include "vacation_mode/_lights_card.html" %}
+        </section>
+    </div>
+    {% endif %}
 </div>
+<script src="{% static 'vacation_mode/livedin.js' %}"></script>
 
 {{ status|json_script:"bm-status" }}
 {{ previews|json_script:"bm-previews" }}
@@ -173,6 +188,10 @@
     const csrfToken = '{{ csrf_token }}';
     const PREHEAT = {{ preheat_enabled|yesno:"true,false" }};
     const ALLOW_DRY = {{ allow_dry_run|yesno:"true,false" }};
+    // Where the Presence lighting card goes: last card in the right-hand column (after
+    // "Here now?" and history, above Dry run), so it never sits above a mode's main card.
+    // One column on phones keeps that order: after "Plan an arrival" and the other cards.
+    const LI_SLOT = '<div id="li-slot"></div>';
     let status = JSON.parse(document.getElementById('bm-status').textContent);
     const previews = JSON.parse(document.getElementById('bm-previews').textContent);
     const skipped = { vacation: new Set(), home: new Set() };
@@ -423,8 +442,8 @@
             h += hero('139,140,246', '179,180,255', 'fa-plane-departure', 'Switching to vacation mode', `${done} of ${steps.length} steps done`);
         }
         const bar = op.kind === 'home' ? ' grn' : op.kind === 'vacation' ? ' ind' : '';
-        h += `<div class="grid"><div class="card c-amb"><h3><span class="ic"><i class="fas fa-list-check"></i></span>Progress</h3>
-              <div class="prog${bar}"><div style="width:${pct}%"></div></div>${liveTimeline(op)}</div><div class="col">`;
+        h += `<div class="grid"><div class="col"><div class="card c-amb"><h3><span class="ic"><i class="fas fa-list-check"></i></span>Progress</h3>
+              <div class="prog${bar}"><div style="width:${pct}%"></div></div>${liveTimeline(op)}</div></div><div class="col">`;
         if (op.kind === 'preheat') {
             h += '<div class="card c-amb"><h3><span class="ic"><i class="fas fa-sliders"></i></span>Change plans</h3>';
             if (editingArrival) {
@@ -443,19 +462,19 @@
                   <div class="stack">${armBtn('cancel', 'b-gh', 'fa-ban', 'Stop', "()=>send('cancel')")}</div>
                   <p class="sub" style="margin-top:14px">Stopping leaves everything as it is now.</p></div>`;
         }
-        return h + historyCard() + '</div></div>';
+        return h + historyCard() + LI_SLOT + '</div></div>';
     }
 
     function renderHome() {
         const n = stepCount('vacation');
         let h = hero('76,195,138', '123,224,174', 'fa-house', 'Lodge is open', 'Set for people' + since(['home', 'preheat']));
         h += problemsCard();
-        h += `<div class="grid"><div class="card c-ind"><h3><span class="ic"><i class="fas fa-plane-departure"></i></span>Leaving?</h3>
+        h += `<div class="grid"><div class="col"><div class="card c-ind"><h3><span class="ic"><i class="fas fa-plane-departure"></i></span>Leaving?</h3>
               <p class="sub">Sets the lodge back for an empty house. Switch off anything you want left as it is.</p>
               <div class="lbl">${plural(n.all, 'step')}</div>${toggles(previews.vacation || [], 'vacation')}
               <div class="foot">${armBtn('vacation', 'b-ind', 'fa-plane-departure', 'Start vacation mode', "()=>startNow('vacation')")}
-              <span class="note">${n.all - n.on ? plural(n.all - n.on, 'step') + ' switched off · ' : ''}Tap twice to confirm</span></div></div>
-              <div class="col">${historyCard()}${dryToggle()}</div></div>`;
+              <span class="note">${n.all - n.on ? plural(n.all - n.on, 'step') + ' switched off · ' : ''}Tap twice to confirm</span></div></div></div>
+              <div class="col">${historyCard()}${LI_SLOT}${dryToggle()}</div></div>`;
         return h;
     }
 
@@ -469,25 +488,37 @@
               ${PREHEAT ? '' : `<div class="lbl">${plural(n.all, 'step')}</div>${toggles(previews.home || [], 'home')}`}
               <div class="foot" style="margin-top:18px"><button type="button" class="btn b-grn" onclick="startNow('home')" ${busy || !n.on ? 'disabled' : ''}><i class="fas fa-house"></i>Open the lodge now</button></div></div>`;
         if (PREHEAT) {
-            h += `<div class="card c-amb"><h3><span class="ic"><i class="fas fa-calendar-check"></i></span>Plan an arrival</h3>
+            h += `<div class="col"><div class="card c-amb"><h3><span class="ic"><i class="fas fa-calendar-check"></i></span>Plan an arrival</h3>
                   <p class="sub">Pick when you'll get here. The lodge warms up in stages so it's ready when you walk in.</p>
-                  ${pickerHtml()}<div class="tl" id="plan-tl">${planTimeline()}</div><div class="foot" id="plan-foot">${planFoot()}</div></div>
-                  <div class="col">${here}${historyCard()}${dryToggle()}</div>`;
+                  ${pickerHtml()}<div class="tl" id="plan-tl">${planTimeline()}</div><div class="foot" id="plan-foot">${planFoot()}</div></div></div>
+                  <div class="col">${here}${historyCard()}${LI_SLOT}${dryToggle()}</div>`;
         } else {
-            h += `${here}<div class="col">${historyCard()}${dryToggle()}</div>`;
+            h += `<div class="col">${here}</div><div class="col">${historyCard()}${LI_SLOT}${dryToggle()}</div>`;
         }
         return h + '</div>';
     }
 
     function render() {
         const m = document.getElementById('main');
-        if (!status) { m.innerHTML = ''; return; }
+        const li = document.getElementById('livedin');
+        if (li) document.getElementById('li-park').appendChild(li);
+        if (!status) {
+            // The mode service didn't answer: the error banner says so. Keep the
+            // Presence lighting card (its switch must stay usable) and keep polling.
+            m.innerHTML = li ? '<div class="grid"><div class="col">' + LI_SLOT + '</div></div>' : '';
+            const s0 = document.getElementById('li-slot');
+            if (li && s0) s0.appendChild(li);
+            schedulePoll();
+            return;
+        }
         if (!pick) pick = defaultPick();
         const op = activeOp();
         if (!op) editingArrival = false;
         if (op) m.innerHTML = renderActive(op);
         else if (status.occupancy === 'home') m.innerHTML = renderHome();
         else m.innerHTML = renderAway();
+        const slot = document.getElementById('li-slot');
+        if (li && slot) slot.appendChild(li);
         schedulePoll();
     }
 
@@ -585,6 +616,10 @@
     }
 
     render();
+    if (window.LiCard) {
+        LiCard.init(document.getElementById('livedin'));
+        setInterval(LiCard.refresh, 30000);
+    }
 </script>
 
 {% endblock %}

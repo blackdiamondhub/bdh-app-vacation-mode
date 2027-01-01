@@ -10,3 +10,22 @@ jobs:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
     with:
       app_id: vacation_mode
+      # Saves the built image (artifact stack-e2e-app) for the load check
+      # below, and installs it through the real hub and supervisor.
+      stack_e2e: true
+
+  presence-lighting-image:
+    # The built image: its time zones, and a Presence lighting slot run end to
+    # end under the app's memory limit (ci/load_check.sh).
+    needs: hub
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stack-e2e-app
+          path: ${{ runner.temp }}/app
+      - name: Load the image
+        run: docker load -i "$RUNNER_TEMP/app/image.tar"
+      - name: Time zones and a running plan
+        run: bash ci/load_check.sh bdh-app-vacation_mode:candidate "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,440 @@
+{
+ "recorded_from": "Sun Peaks Home Assistant, read-only GET /api/states",
+ "states": {
+  "input_boolean.home_away_mode_enabled": {
+   "attributes": {
+    "editable": true,
+    "friendly_name": "Home Away Mode Enabled",
+    "icon": "mdi:home"
+   },
+   "context": {
+    "id": "01MAFR95CZ6A1Q1AX1NZQ58R8C",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "input_boolean.home_away_mode_enabled",
+   "last_changed": "2026-12-22T20:49:56.127711+00:00",
+   "last_reported": "2026-12-22T20:49:56.127711+00:00",
+   "last_updated": "2026-12-22T20:49:56.127711+00:00",
+   "state": "off"
+  },
+  "input_select.bdl_occupancy": {
+   "attributes": {
+    "editable": true,
+    "friendly_name": "BDL Occupancy",
+    "icon": "mdi:home-clock",
+    "options": [
+     "home",
+     "preheat",
+     "away"
+    ]
+   },
+   "context": {
+    "id": "01MAFR95CTH04A6NP51FA46YZQ",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "input_select.bdl_occupancy",
+   "last_changed": "2026-12-22T20:49:56.122470+00:00",
+   "last_reported": "2026-12-22T20:49:56.122470+00:00",
+   "last_updated": "2026-12-22T20:49:56.122470+00:00",
+   "state": "home"
+  },
+  "light.basement_game_area_main_lights": {
+   "attributes": {
+    "brightness": null,
+    "color_mode": null,
+    "device_id": "16",
+    "friendly_name": "Basement Game Area Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "13"
+   },
+   "context": {
+    "id": "01MB4791N3V709JDJ6VR4QT1VW",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.basement_game_area_main_lights",
+   "last_changed": "2026-12-30T19:36:49.571011+00:00",
+   "last_reported": "2026-12-30T19:36:49.571011+00:00",
+   "last_updated": "2026-12-30T19:36:49.571011+00:00",
+   "state": "off"
+  },
+  "light.bunk_with_queen_bedroom_main_lights": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "brightness",
+    "device_id": "2",
+    "friendly_name": "Bunk With Queen Bedroom Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "1"
+   },
+   "context": {
+    "id": "01MB4791MT3V9085BPH3BY2AE3",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.bunk_with_queen_bedroom_main_lights",
+   "last_changed": "2026-12-30T19:36:49.562127+00:00",
+   "last_reported": "2026-12-30T19:36:49.562127+00:00",
+   "last_updated": "2026-12-30T19:36:49.562127+00:00",
+   "state": "on"
+  },
+  "light.dining_room_ap_led": {
+   "attributes": {
+    "color_mode": "onoff",
+    "friendly_name": "Dining Room AP LED",
+    "supported_color_modes": [
+     "onoff"
+    ],
+    "supported_features": 0
+   },
+   "context": {
+    "id": "01MAXNNJTAVJD75M2QX3JB0MBE",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.dining_room_ap_led",
+   "last_changed": "2026-12-28T06:33:39.402313+00:00",
+   "last_reported": "2026-12-28T06:33:39.402313+00:00",
+   "last_updated": "2026-12-28T06:33:39.402313+00:00",
+   "state": "on"
+  },
+  "light.dining_room_chandelier": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "brightness",
+    "device_id": "48",
+    "friendly_name": "Dining Room Chandelier",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "32"
+   },
+   "context": {
+    "id": "01MB4A3C7Q23613WGBJ7HZGNVK",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.dining_room_chandelier",
+   "last_changed": "2026-12-30T20:26:09.527243+00:00",
+   "last_reported": "2026-12-30T20:26:09.527243+00:00",
+   "last_updated": "2026-12-30T20:26:09.527243+00:00",
+   "state": "on"
+  },
+  "light.double_bunk_bedroom_main_lights": {
+   "attributes": {
+    "brightness": null,
+    "color_mode": null,
+    "device_id": "3",
+    "friendly_name": "Double Bunk Bedroom Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "2"
+   },
+   "context": {
+    "id": "01MB4791MV82RR02X5CFGCG7VS",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.double_bunk_bedroom_main_lights",
+   "last_changed": "2026-12-30T19:36:49.563774+00:00",
+   "last_reported": "2026-12-30T19:36:49.563774+00:00",
+   "last_updated": "2026-12-30T19:36:49.563774+00:00",
+   "state": "off"
+  },
+  "light.hot_tub_light": {
+   "attributes": {
+    "color_mode": null,
+    "friendly_name": "Hot Tub Light",
+    "icon": "mdi:lightbulb",
+    "supported_color_modes": [
+     "onoff"
+    ],
+    "supported_features": 0
+   },
+   "context": {
+    "id": "01MB2Z8DQRHVV7WQMCPEN8VQZ2",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.hot_tub_light",
+   "last_changed": "2026-12-30T07:57:26.136160+00:00",
+   "last_reported": "2026-12-30T07:57:26.136160+00:00",
+   "last_updated": "2026-12-30T07:57:26.136160+00:00",
+   "state": "off"
+  },
+  "light.house": {
+   "attributes": {
+    "brightness": null,
+    "color_mode": null,
+    "friendly_name": "House",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 0
+   },
+   "context": {
+    "id": "01MB2RJ3ZQP20WY1D31A24Y2TX",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.house",
+   "last_changed": "2026-12-30T06:00:23.799619+00:00",
+   "last_reported": "2026-12-30T06:00:23.799619+00:00",
+   "last_updated": "2026-12-30T06:00:23.799619+00:00",
+   "state": "off"
+  },
+  "light.kids_bathroom_main_lights": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "brightness",
+    "device_id": "4",
+    "friendly_name": "Kids Bathroom Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "3"
+   },
+   "context": {
+    "id": "01MB4791MWMESX5D0RSAFAMAM4",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.kids_bathroom_main_lights",
+   "last_changed": "2026-12-30T19:36:49.564456+00:00",
+   "last_reported": "2026-12-30T19:36:49.564456+00:00",
+   "last_updated": "2026-12-30T19:36:49.564456+00:00",
+   "state": "on"
+  },
+  "light.kitchen_island_pendants": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "brightness",
+    "device_id": "49",
+    "friendly_name": "Kitchen Island Pendants",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "33"
+   },
+   "context": {
+    "id": "01MB4791NFKC9FJ4HE2XR2BPRW",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.kitchen_island_pendants",
+   "last_changed": "2026-12-30T19:36:49.583734+00:00",
+   "last_reported": "2026-12-30T19:36:49.583734+00:00",
+   "last_updated": "2026-12-30T19:36:49.583734+00:00",
+   "state": "on"
+  },
+  "light.kitchen_main_lights": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "brightness",
+    "device_id": "51",
+    "friendly_name": "Kitchen Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "34"
+   },
+   "context": {
+    "id": "01MB4791NGAEYF3CJZ8EKCAZE9",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.kitchen_main_lights",
+   "last_changed": "2026-12-30T19:36:49.584400+00:00",
+   "last_reported": "2026-12-30T19:36:49.584400+00:00",
+   "last_updated": "2026-12-30T19:36:49.584400+00:00",
+   "state": "on"
+  },
+  "light.kitchen_shelf_lights": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "brightness",
+    "device_id": "81",
+    "friendly_name": "Kitchen Shelf Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "56"
+   },
+   "context": {
+    "id": "01MB48JZ6VGM9EP0GREEP0HWD5",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.kitchen_shelf_lights",
+   "last_changed": "2026-12-30T19:36:49.591930+00:00",
+   "last_reported": "2026-12-30T19:59:43.323100+00:00",
+   "last_updated": "2026-12-30T19:59:43.323100+00:00",
+   "state": "on"
+  },
+  "light.living_room_fireplace_top_light": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "rgb",
+    "friendly_name": "Living Room Fireplace Top light",
+    "hs_color": [
+     14.118,
+     100.0
+    ],
+    "rgb_color": [
+     255,
+     60,
+     0
+    ],
+    "supported_color_modes": [
+     "rgb"
+    ],
+    "supported_features": 0,
+    "xy_color": [
+     0.679,
+     0.318
+    ]
+   },
+   "context": {
+    "id": "01MB13W30GB43H8J0R0G11WEH3",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.living_room_fireplace_top_light",
+   "last_changed": "2026-12-29T14:39:35.952706+00:00",
+   "last_reported": "2026-12-29T14:39:35.952706+00:00",
+   "last_updated": "2026-12-29T14:39:35.952706+00:00",
+   "state": "on"
+  },
+  "light.living_room_main_lights": {
+   "attributes": {
+    "brightness": 255,
+    "color_mode": "brightness",
+    "device_id": "46",
+    "friendly_name": "Living Room Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "31"
+   },
+   "context": {
+    "id": "01MB4791NDBVFPRT8F6SXMJJJV",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.living_room_main_lights",
+   "last_changed": "2026-12-30T19:36:49.581534+00:00",
+   "last_reported": "2026-12-30T19:36:49.581534+00:00",
+   "last_updated": "2026-12-30T19:36:49.581534+00:00",
+   "state": "on"
+  },
+  "light.master_bathroom_main_lights": {
+   "attributes": {
+    "brightness": null,
+    "color_mode": null,
+    "device_id": "28",
+    "friendly_name": "Master Bathroom Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "18"
+   },
+   "context": {
+    "id": "01MB42T9ECAQTFF4NP5B9TWN69",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.master_bathroom_main_lights",
+   "last_changed": "2026-12-30T18:18:51.724080+00:00",
+   "last_reported": "2026-12-30T18:18:51.724080+00:00",
+   "last_updated": "2026-12-30T18:18:51.724080+00:00",
+   "state": "off"
+  },
+  "light.master_bedroom_left_reading_light": {
+   "attributes": {
+    "brightness": null,
+    "color_mode": null,
+    "device_id": "23",
+    "friendly_name": "Master Bedroom Left Reading Light",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "15"
+   },
+   "context": {
+    "id": "01MB2V2XRR8B7JC8GGPS0ZPM8S",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.master_bedroom_left_reading_light",
+   "last_changed": "2026-12-30T06:44:31.640507+00:00",
+   "last_reported": "2026-12-30T06:44:31.640507+00:00",
+   "last_updated": "2026-12-30T06:44:31.640507+00:00",
+   "state": "off"
+  },
+  "light.master_bedroom_main_lights": {
+   "attributes": {
+    "brightness": null,
+    "color_mode": null,
+    "device_id": "25",
+    "friendly_name": "Master Bedroom Main Lights",
+    "supported_color_modes": [
+     "brightness"
+    ],
+    "supported_features": 32,
+    "zone_id": "17"
+   },
+   "context": {
+    "id": "01MB2V40TX9HXSKGB1F2SX6RQQ",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "light.master_bedroom_main_lights",
+   "last_changed": "2026-12-30T06:45:07.549329+00:00",
+   "last_reported": "2026-12-30T06:45:07.549329+00:00",
+   "last_updated": "2026-12-30T06:45:07.549329+00:00",
+   "state": "off"
+  },
+  "sun.sun": {
+   "attributes": {
+    "azimuth": 193.21,
+    "elevation": 15.05,
+    "friendly_name": "Sun",
+    "next_dawn": "2026-12-31T15:14:06.456652+00:00",
+    "next_dusk": "2026-12-31T00:50:20.523812+00:00",
+    "next_midnight": "2026-12-31T08:02:35+00:00",
+    "next_noon": "2026-12-31T20:02:11+00:00",
+    "next_rising": "2026-12-31T15:55:35.206447+00:00",
+    "next_setting": "2026-12-31T00:08:47.897909+00:00",
+    "rising": false
+   },
+   "context": {
+    "id": "01MB4BX4CHXC7VNHM7ZMMSCD1V",
+    "parent_id": null,
+    "user_id": null
+   },
+   "entity_id": "sun.sun",
+   "last_changed": "2026-12-30T16:01:34.915905+00:00",
+   "last_reported": "2026-12-30T20:57:42.033407+00:00",
+   "last_updated": "2026-12-30T20:57:42.033407+00:00",
+   "state": "above_horizon"
+  }
+ }
+}

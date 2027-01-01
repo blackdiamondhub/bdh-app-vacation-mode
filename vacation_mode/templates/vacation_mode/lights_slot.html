@@ -1,0 +1,140 @@
+{% extends "hub_settings/_layout.html" %}
+{% load static %}
+{% block title %}{% if ed.is_new %}New {{ slot_word }}{% else %}{{ ed.slot.name }}{% endif %} · Presence lighting{% endblock %}
+{% block extra_head %}{{ block.super }}
+<link rel="stylesheet" href="{% static 'vacation_mode/livedin.css' %}">
+{% endblock %}
+{% block section %}
+{% include "vacation_mode/_lights_icons.html" %}
+<div class="li-scope" id="li-editor">
+    <div class="crumb"><a href="{% url 'vacation_mode_lights' %}">‹ Presence lighting</a></div>
+    <div class="hst-head"><div>
+        <h2 id="li-title">{% if ed.is_new %}New {{ slot_word }}{% else %}{{ ed.slot.name }}{% endif %}</h2>
+        <p>When the {{ slot_word }} ends it tries to turn off the lights it turned on, unless someone changed them or the lodge was opened.
+           A {{ slot_word }} is skipped if it’s still light out when it would start.</p>
+    </div></div>
+
+    <form method="post" id="li-form" novalidate{% if failed %} data-dirty data-problems="{{ ed.problem_count }}"{% endif %}
+          data-check="{% url 'vacation_mode_lights_check' %}" data-sid="{% if not ed.is_new %}{{ ed.slot.id }}{% endif %}">
+        {% csrf_token %}
+        <input type="hidden" name="sid" value="{% if not ed.is_new %}{{ ed.slot.id }}{% endif %}" data-clean>
+
+        <section class="hst-card" aria-labelledby="li-h-when"><h3 id="li-h-when">When</h3>
+            <div class="hst-row">
+                <div class="lbl"><b><label for="li-name">Name</label></b>
+                    <ul class="li-errs" data-err="name">{% for e in ed.field_errors.name %}<li>{{ e }}</li>{% endfor %}</ul></div>
+                <div class="ctl"><input class="hst-in txt{% if ed.field_errors.name %} bad{% endif %}" id="li-name" name="name" type="text"
+                    maxlength="40" autocomplete="off" value="{{ ed.slot.name }}" placeholder="e.g. Dessert"{% if ed.is_new %} autofocus{% endif %}></div>
+            </div>
+            <div class="hst-row">
+                <div class="lbl"><b id="li-starts">Starts</b><small>At a time picked at random in a window, or after another {{ slot_word }}.</small></div>
+                <div class="ctl"><div class="li-seg" role="radiogroup" aria-labelledby="li-starts">
+                    <label{% if ed.mode == 'time' %} class="on"{% endif %}><input type="radio" name="mode" value="time"{% if ed.mode == 'time' %} checked{% endif %}>At a time</label>
+                    <label{% if ed.mode == 'after' %} class="on"{% endif %}><input type="radio" name="mode" value="after"{% if ed.mode == 'after' %} checked{% endif %}{% if not ed.after_choices %} disabled{% endif %}>After a {{ slot_word }}</label>
+                </div></div>
+            </div>
+            <div class="hst-row" data-mode="time"{% if ed.mode != 'time' %} hidden{% endif %}>
+                <div class="lbl"><b id="li-win">Between</b><small>Lodge time.</small>
+                    <ul class="li-errs" data-err="window">{% for e in ed.field_errors.window %}<li>{{ e }}</li>{% endfor %}</ul></div>
+                <div class="ctl">
+                    <input class="hst-in time{% if ed.field_errors.window %} bad{% endif %}" type="time" step="300" name="win_from" value="{{ ed.win_from }}" aria-label="Earliest start">
+                    <span class="hst-unit">and</span>
+                    <input class="hst-in time{% if ed.field_errors.window %} bad{% endif %}" type="time" step="300" name="win_to" value="{{ ed.win_to }}" aria-label="Latest start">
+                </div>
+            </div>
+            <div class="hst-row" data-mode="after"{% if ed.mode != 'after' %} hidden{% endif %}>
+                <div class="lbl"><b>After</b>
+                    <ul class="li-errs" data-err="after">{% for e in ed.field_errors.after %}<li>{{ e }}</li>{% endfor %}</ul></div>
+                <div class="ctl">
+                    <select class="hst-in sel" name="after" aria-label="Which {{ slot_word }}">
+                        {% for c in ed.after_choices %}<option value="{{ c.id }}"{% if c.id == ed.after %} selected{% endif %}>{{ c.name }}</option>{% endfor %}
+                    </select>
+                    <select class="hst-in sel edge" name="edge" aria-label="Starts or ends">
+                        <option value="end"{% if ed.edge == 'end' %} selected{% endif %}>ends</option>
+                        <option value="start"{% if ed.edge == 'start' %} selected{% endif %}>starts</option>
+                    </select>
+                    <span class="li-nw">
+                    <input class="hst-in num{% if ed.field_errors.after %} bad{% endif %}" type="text" inputmode="numeric" name="gap_min" value="{{ ed.gap.0|default_if_none:'' }}" aria-label="At least, minutes later">
+                    <span class="hst-unit">to</span>
+                    <input class="hst-in num{% if ed.field_errors.after %} bad{% endif %}" type="text" inputmode="numeric" name="gap_max" value="{{ ed.gap.1|default_if_none:'' }}" aria-label="At most, minutes later">
+                    <span class="hst-unit">min later</span>
+                    </span>
+                </div>
+            </div>
+            <div class="hst-row">
+                <div class="lbl"><b>On for</b><small>Picked at random each evening.</small>
+                    <ul class="li-errs" data-err="dur">{% for e in ed.field_errors.dur %}<li>{{ e }}</li>{% endfor %}</ul></div>
+                <div class="ctl">
+                    <input class="hst-in num{% if ed.field_errors.dur %} bad{% endif %}" type="text" inputmode="numeric" name="dur_min" value="{{ ed.dur.0|default_if_none:'' }}" aria-label="At least, minutes">
+                    <span class="hst-unit">to</span>
+                    <input class="hst-in num{% if ed.field_errors.dur %} bad{% endif %}" type="text" inputmode="numeric" name="dur_max" value="{{ ed.dur.1|default_if_none:'' }}" aria-label="At most, minutes">
+                    <span class="hst-unit">min</span>
+                </div>
+            </div>
+            <div class="hst-row"><div class="lbl"><small id="li-usually" aria-live="polite">{{ ed.usually }}</small></div></div>
+        </section>
+
+        <section class="hst-card" aria-labelledby="li-h-lights"><h3 id="li-h-lights">Lights</h3>
+            <ul class="li-errs" data-err="lights" style="padding:10px 22px 0">{% for e in ed.field_errors.lights %}<li>{{ e }}</li>{% endfor %}{% for e in ed.field_errors.slots %}<li>{{ e }}</li>{% endfor %}</ul>
+            {% if ed.approved is None %}
+            <p class="li-help"><span class="li-err">The hub didn’t say which lights are allowed, so they can’t be listed. Try again in a minute.</span></p>
+            {% elif not ed.groups %}
+            <p class="li-help">No lights are allowed yet. <a class="lk" target="_top" href="{{ ed.hub_manage }}">Choose lights ›</a></p>
+            {% endif %}
+            {% for g in ed.groups %}
+            <div class="li-grph{% if g.lights.0.lost %} wn{% endif %}">{{ g.area }}</div>
+            {% for li in g.lights %}
+            <div class="li-light{% if not li.checked %} off{% endif %}" data-light="{{ li.entity_id }}">
+                <label><input type="checkbox" name="light" value="{{ li.entity_id }}"{% if li.checked %} checked{% endif %}>
+                    <span class="t">{{ li.name }}
+                        {% if li.lost %}<small class="wn">Isn’t allowed any more, so it’s skipped. <a class="lk" target="_top" href="{{ ed.hub_manage }}">Choose lights ›</a></small>
+                        {% elif li.also %}<small data-also{% if li.errors %} hidden{% endif %}>Also in {{ li.also }}</small>{% endif %}
+                        <small class="err" data-err-light="{{ li.entity_id }}"{% if not li.errors %} hidden{% endif %}>{% for e in li.errors %}{{ e }} {% endfor %}</small>
+                        {% if not li.dimmable %}<small class="li-onoff2">On (not dimmable)</small>{% endif %}
+                    </span></label>
+                {% if li.dimmable %}
+                <input type="hidden" name="pct:{{ li.entity_id }}" value="{{ li.pct }}">
+                <span class="li-step" role="group" aria-label="{{ li.name }} brightness">
+                    <button type="button" data-step="-10" aria-label="Dimmer"{% if li.pct <= 10 %} disabled{% endif %}><svg class="i"><use href="#li-minus"/></svg></button>
+                    <output aria-live="polite">{{ li.pct }}%</output>
+                    <button type="button" data-step="10" aria-label="Brighter"{% if li.pct >= 100 %} disabled{% endif %}><svg class="i"><use href="#li-plus"/></svg></button>
+                </span>
+                {% else %}
+                <input type="hidden" name="pct:{{ li.entity_id }}" value="onoff">
+                <span class="li-onoff">On (not dimmable)</span>
+                {% endif %}
+            </div>
+            {% endfor %}
+            {% endfor %}
+            {% if ed.groups %}
+            <p class="li-help">Shows the {{ ed.approved_count }} light{{ ed.approved_count|pluralize }} Vacation Mode may use. Up to {{ ed.max_lights }} in a {{ slot_word }}.
+                Light groups aren’t listed; pick the lights in them. Missing one? <a class="lk" target="_top" href="{{ ed.hub_manage }}">Choose lights ›</a></p>
+            {% endif %}
+        </section>
+
+        {% if not ed.is_new %}
+        <section class="hst-card" aria-labelledby="li-h-remove"><h3 id="li-h-remove">Remove</h3>
+            <div class="hst-row">
+                <div class="lbl"><b>Remove this {{ slot_word }}</b>
+                    <small id="li-rm-why">{% if ed.blocked_by %}{{ ed.blocked_by|join:", " }} start{{ ed.blocked_by|length|pluralize:"s," }} after {{ ed.slot.name }}. Change {% if ed.blocked_by|length == 1 %}{{ ed.blocked_by.0 }}{% else %}them{% endif %} first.{% else %}Changes start with the next evening’s plan.{% endif %}</small></div>
+                <div class="ctl">
+                    <button type="button" class="bdh-hold" id="li-remove" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger"
+                            data-hold-pending="Removing" data-url="{% url 'vacation_mode_lights_remove' ed.slot.id %}"
+                            aria-describedby="li-rm-why"{% if ed.blocked_by %} disabled{% endif %}>
+                        <span class="lbl">Remove {{ ed.slot.name }}</span></button>
+                </div>
+            </div>
+        </section>
+        {% endif %}
+
+        {# On an existing slot the bar shows from the first change; a new slot is unsaved from the start. #}
+        <div class="li-savebar"{% if not ed.is_new and not failed %} hidden{% endif %}>
+            <span class="s" aria-live="polite">{% if failed %}<b>Not saved.</b> <span class="li-err">Fix {{ ed.problem_count }} problem{{ ed.problem_count|pluralize }} to save.</span>{% elif ed.is_new %}<b>New {{ slot_word }}.</b> Not saved yet.{% endif %}</span>
+            <a class="hst-btn ghost" href="{% url 'vacation_mode_lights' %}">{% if ed.is_new %}Cancel{% else %}Discard{% endif %}</a>
+            <button type="submit" class="hst-btn" data-save{% if not ed.is_new and not failed %} disabled{% endif %}{% if failed %} aria-disabled="true"{% endif %}>Save</button>
+        </div>
+        <div class="li-barpad"></div>
+    </form>
+</div>
+<script src="{% static 'vacation_mode/livedin.js' %}"></script>
+{% endblock %}

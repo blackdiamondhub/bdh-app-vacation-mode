@@ -1,0 +1,92 @@
+{% extends "hub_settings/_layout.html" %}
+{% load static %}
+{% block title %}Presence lighting{% endblock %}
+{% block extra_head %}{{ block.super }}
+<link rel="stylesheet" href="{% static 'vacation_mode/livedin.css' %}">
+{% endblock %}
+{% block section %}
+{% include "vacation_mode/_lights_icons.html" %}
+<div class="li-scope" id="li-settings">
+    <div class="crumb"><a href="{% url 'vacation_mode' %}">‹ Vacation Mode</a></div>
+    <div class="hst-head"><div>
+        <h2>Presence lighting</h2>
+        <p>While the lodge is away, these {{ slot_words }} turn lights on in the evening so it looks like someone’s there.
+           Times vary a little each evening.{% if not page.builtin %} Turn it on or off on the Vacation Mode page.{% endif %}</p>
+    </div></div>
+    {% if saved %}<span hidden data-saved-text="{{ saved_text }}"></span>{% endif %}
+
+    {% if page.builtin %}
+    <div class="hst-note bad" id="li-builtin">Presence lighting can’t run on this hub. It needs the lodge’s mode service (AppDaemon)
+        to know when the lodge is away, and this hub uses Vacation Mode’s built-in steps. You can still edit the plan.
+        The mode service is set with “bdl_modes URL” on the <a class="lk" target="_top" href="{{ page.hub_manage }}">app’s Manage page</a>.</div>
+    {% endif %}
+    {% if page.plan_problems %}
+    <div class="hst-note bad">The plan has {{ page.plan_problems }} problem{{ page.plan_problems|pluralize }}, so no lights turn on until
+        {{ page.plan_problems|pluralize:"it’s,they’re" }} fixed. Open the {{ slot_word }} marked below.</div>
+    {% endif %}
+
+    <section class="hst-card" aria-labelledby="li-h-lights"><h3 id="li-h-lights">Lights</h3>
+        <div class="hst-row">
+            {% if page.approved_count is None %}
+            <div class="lbl"><b>Lights it can use</b><small class="wn">The hub didn’t say which lights are allowed. Try again in a minute.</small></div>
+            <div class="ctl"><a class="hst-btn ghost" target="_top" href="{{ page.hub_manage }}">Choose lights ›</a></div>
+            {% elif page.approved_count == 0 %}
+            <div class="lbl"><b>Lights it can use</b><small>None yet. Pick the lights on the app’s Manage page under “What it can control”.
+                The suggested plan below is ready to use once they’re allowed.</small></div>
+            <div class="ctl"><a class="hst-btn" target="_top" href="{{ page.hub_manage }}">Choose lights ›</a></div>
+            {% else %}
+            <div class="lbl"><b>Lights it can use: {{ page.approved_count }}</b><small>Only these can go in a {{ slot_word }}.
+                To add or remove one, use the app’s Manage page.</small></div>
+            <div class="ctl"><a class="hst-btn ghost" target="_top" href="{{ page.hub_manage }}">Choose lights ›</a></div>
+            {% endif %}
+        </div>
+    </section>
+
+    {% if page.chart.rows %}
+    <section class="hst-card li-gantt-card" aria-labelledby="li-h-chart"><h3 id="li-h-chart">A typical evening</h3>
+        <div class="li-gantt" role="img" aria-label="When each {{ slot_word }} usually runs, from 5 PM to 1 AM">
+            <div class="axis">{% for a in page.chart.axis %}<span style="left:{{ a.left }}%">{{ a.label }}</span>{% endfor %}</div>
+            {% for r in page.chart.rows %}
+            <div class="gr"><span class="n">{{ r.name }}</span><div class="tr">
+                <span class="b var" style="left:{{ r.far_left }}%;width:{{ r.far_width }}%;background:{{ r.color }}"></span>
+                <span class="b{% if r.bad %} bad{% endif %}" style="left:{{ r.typ_left }}%;width:{{ r.typ_width }}%;background:{{ r.color }}"></span>
+            </div></div>
+            {% endfor %}
+            <div class="cap">Solid: a typical evening. Faded: the earliest and latest it can run.</div>
+        </div>
+    </section>
+    {% endif %}
+
+    <section class="hst-card" aria-labelledby="li-h-slots"><h3 id="li-h-slots">{{ slot_words|capfirst }}</h3>
+        {% for s in page.slots %}
+        <a class="li-slot" href="{% url 'vacation_mode_lights_slot' s.id %}" data-slot="{{ s.id }}">
+            <span class="sw" style="background:{{ s.color }}"></span>
+            <span class="lbl"><b>{{ s.name }}</b>
+                <div class="when">{{ s.rule }}</div>
+                <small>{% if page.approved_count == 0 %}No allowed lights yet{% else %}{{ s.lights|default:"No lights picked" }}{% endif %}</small>
+                {% if page.approved_count != 0 %}{% for f in s.flags %}<div class="fl"><svg class="i"><use href="#li-warn"/></svg><span>{{ f }}</span></div>{% endfor %}{% endif %}
+                {% for e in s.errors %}<div class="fl bad"><svg class="i"><use href="#li-x"/></svg><span>{{ e }}</span></div>{% endfor %}
+            </span>
+            <span class="go" aria-hidden="true">›</span>
+        </a>
+        {% empty %}
+        <div class="hst-row"><div class="lbl"><small>No {{ slot_words }} yet. Add one to plan the evening.</small></div></div>
+        {% endfor %}
+        <div class="hst-row">
+            <div class="lbl"><small>Changes start with the next evening’s plan.</small></div>
+            <div class="ctl">{% if page.can_add %}<a class="hst-btn ghost" href="{% url 'vacation_mode_lights_new' %}"><svg class="i"><use href="#li-plus"/></svg>Add {{ slot_word }}</a>
+                {% else %}<span class="hst-btn" aria-disabled="true">Add {{ slot_word }}</span><small class="hst-unit">Up to {{ page.max_slots }} {{ slot_words }}.</small>{% endif %}</div>
+        </div>
+    </section>
+</div>
+{% if saved %}
+<script>
+    // embed.js loads after the page's content; toast once it has.
+    document.addEventListener('DOMContentLoaded', function () {
+        var el = document.querySelector('[data-saved-text]');
+        if (el && window.bdh && bdh.toast) bdh.toast(el.getAttribute('data-saved-text'), 'success');
+        if (history.replaceState) history.replaceState(null, '', location.pathname);
+    });
+</script>
+{% endif %}
+{% endblock %}
